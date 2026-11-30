@@ -1,4 +1,6 @@
 """Run the laboratory workspace with Python and the system JavaScriptCore library."""
+import base64
+import binascii
 import ctypes
 import ctypes.util
 import hashlib
@@ -29,6 +31,9 @@ AUTHORITY = urlsplit(ORIGIN).netloc
 SECURE = ORIGIN.startswith("https://")
 SESSION_SECONDS = 86400
 LIMIT = 24_000
+PHOTO_LIMIT = 768 * 1024
+BASE64_LIMIT = 4 * ((PHOTO_LIMIT + 2) // 3)
+PHOTO_PATH = re.compile(r"/api/workspace/photo/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})")
 SETUP = DATA / "first-run-code"
 PASSWORD_COST = {"n": 16384, "r": 8, "p": 1, "dklen": 64}
 
@@ -49,7 +54,7 @@ BRIDGE = """
     const state = input.state || empty();
     const actor = input.actor || state.users.find(user => user.id === input.userId);
     if (!actor || actor.disabled) fail('请重新登录', 401);
-    if (input.action) mutate(state, actor, input.action, input.fields);
+    if (input.action) mutate(state, actor, input.action, input.fields, input.photoId);
     return JSON.stringify({state, result: view(state, actor)});
   } catch (error) {
     return JSON.stringify({error: error.status ? error.message : '服务暂时不可用，请稍后重试',
@@ -123,9 +128,10 @@ class JavaScriptCore:
             self.lib.JSGlobalContextRelease(context)
 
 
-def run_core(state, user_id="", action="", fields=None, actor=None):
+def run_core(state, user_id="", action="", fields=None, actor=None, photo_id=None):
     pool = [str(uuid.uuid4()) for _ in range(max(256, len(state["users"]) + 8))] if action else []
-    entry = {"state": state, "userId": user_id, "action": action, "fields": fields or {}, "actor": actor, "uuids": pool}
+    entry = {"state": state, "userId": user_id, "action": action, "fields": fields or {},
+             "actor": actor, "uuids": pool, "photoId": photo_id}
     # Encode the payload twice so it is a JavaScript string argument to JSON.parse.
     program = BRIDGE.replace("INPUT_TEXT", json.dumps(json.dumps(entry, ensure_ascii=True)), 1)
     result = ENGINE.evaluate(program)
@@ -172,6 +178,7 @@ def initial_data():
         db.execute("PRAGMA journal_mode = WAL")
         db.execute("CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY, data TEXT NOT NULL)")
         db.execute("CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS photos (id TEXT PRIMARY KEY, content BLOB NOT NULL)")
         blank = {"users": [], "devices": [], "requests": [], "notices": [], "history": [], "seq": 0}
         db.execute("INSERT OR IGNORE INTO workspace (id, data) VALUES (1, ?)", (json.dumps(blank),))
         if not current_state(db)["users"] and not SETUP.exists():
@@ -196,6 +203,24 @@ def throttle(key):
         attempts[key] = (start, count + 1)
 
 
+def decode_photo(action, fields):
+    if action != "request" or fields.get("kind") != "add":
+        raise LabError("只能为新增设备申请上传照片")
+    encoded = fields.get("photo")
+    error = "设备照片无效或超过大小限制"
+    if not isinstance(encoded, str) or not 0 < len(encoded) <= BASE64_LIMIT:
+        raise LabError(error)
+    try:
+        photo = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        raise LabError(error) from None
+    if (not 5 <= len(photo) <= PHOTO_LIMIT
+            or not photo.startswith(b"\xff\xd8\xff") or not photo.endswith(b"\xff\xd9")
+            or base64.b64encode(photo).decode("ascii") != encoded):
+        raise LabError(error)
+    return photo
+
+
 class LabHandler(BaseHTTPRequestHandler):
     def setup(self):
         self.request.settimeout(12)
@@ -207,7 +232,7 @@ class LabHandler(BaseHTTPRequestHandler):
 
     def finish_response(self, content, status, content_type, cookie=None):
         self.send_response(status)
-        self.send_header("Content-Type", f"{content_type}; charset=utf-8")
+        self.send_header("Content-Type", content_type if content_type.startswith("image/") else f"{content_type}; charset=utf-8")
         self.send_header("Content-Length", str(len(content)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -252,7 +277,7 @@ class LabHandler(BaseHTTPRequestHandler):
             return next((u for u in state["users"] if u["id"] == session[0] and not u.get("disabled")), None)
         return None
 
-    def read_request(self):
+    def read_request(self, with_photo):
         source = self.headers.get("Origin")
         if (source and source != ORIGIN) or self.headers.get("Sec-Fetch-Site") == "cross-site":
             raise LabError("请从系统页面发起操作", 403)
@@ -262,7 +287,7 @@ class LabHandler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise LabError("无效的请求长度")
-        if not 0 < size <= LIMIT:
+        if not 0 < size <= LIMIT + (BASE64_LIMIT if with_photo else 0):
             raise LabError("提交内容为空或过长", 413)
         request = json.loads(self.rfile.read(size))
         if not isinstance(request, dict) or not isinstance(request.get("action"), str):
@@ -270,6 +295,9 @@ class LabHandler(BaseHTTPRequestHandler):
         fields = request.get("body", {})
         if not isinstance(fields, dict):
             raise LabError("无效的操作参数")
+        encoded = fields.get("photo")
+        if with_photo and size - (len(encoded) if isinstance(encoded, str) else 0) > LIMIT:
+            raise LabError("提交内容过长", 413)
         return request["action"], fields
 
     def read_workspace(self, db, token):
@@ -279,6 +307,21 @@ class LabHandler(BaseHTTPRequestHandler):
             return self.reply({"mode": "local", "setup": not state["users"]}, 401)
         _, result = run_core(state, user_id=user["id"])
         self.reply({"mode": "local", **result})
+
+    def read_photo(self, token, photo_id):
+        with database() as db:
+            state = current_state(db)
+            user = self.current_user(db, state, token)
+            if not user:
+                raise LabError("请重新登录", 401)
+            _, visible = run_core(state, user_id=user["id"])
+            if (not any(d.get("photoId") == photo_id for d in visible.get("devices", []))
+                    and not any(r["payload"].get("photoId") == photo_id for r in visible.get("requests", []))):
+                raise LabError("找不到设备照片", 404)
+            row = db.execute("SELECT content FROM photos WHERE id = ?", (photo_id,)).fetchone()
+            if not row:
+                raise LabError("找不到设备照片", 404)
+        self.finish_response(row[0], 200, "image/jpeg")
 
     def setup_account(self, db, state, p):
         throttle("setup:" + self.client_address[0])
@@ -297,11 +340,18 @@ class LabHandler(BaseHTTPRequestHandler):
         _, result = run_core(new_state, user_id=user["id"])
         return result, self.new_session(db, user)
 
-    def api(self, token):
+    def api(self, token, with_photo=False):
         with database() as db:
             if self.command == "GET":
                 return self.read_workspace(db, token)
-            action, p = self.read_request()
+            if with_photo:
+                user = self.current_user(db, current_state(db), token)
+                if not user:
+                    raise LabError("请重新登录", 401)
+                if user.get("mustChangePassword"):
+                    raise LabError("请先修改初始密码", 403)
+            action, p = self.read_request(with_photo)
+            photo = decode_photo(action, p) if with_photo else None
             if action == "logout":
                 if token:
                     db.execute("DELETE FROM sessions WHERE token = ?", (token_digest(token),))
@@ -341,10 +391,14 @@ class LabHandler(BaseHTTPRequestHandler):
                 else:
                     fields = dict(p)
                     fields.pop("credential", None)
+                    fields.pop("photo", None)
                     password = fields.pop("password", None)
                     if action == "account" and user["role"] == "super" and (not p.get("id") or password):
                         fields["credential"] = make_password(password)
-                    new_state, result = run_core(state, user_id=user["id"], action=action, fields=fields)
+                    photo_id = str(uuid.uuid4()) if photo else None
+                    new_state, result = run_core(state, user_id=user["id"], action=action, fields=fields, photo_id=photo_id)
+                    if photo_id:
+                        db.execute("INSERT INTO photos (id, content) VALUES (?, ?)", (photo_id, photo))
                     write_state(db, new_state)
                     if action == "account" and p.get("id") and (p.get("disabled") or fields.get("credential")):
                         db.execute("DELETE FROM sessions WHERE user_id = ?", (p["id"],))
@@ -360,6 +414,11 @@ class LabHandler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             if path == "/api/workspace" and self.command in ("GET", "POST"):
                 return self.api(self.token())
+            if path == "/api/workspace/add-with-photo" and self.command == "POST":
+                return self.api(self.token(), with_photo=True)
+            match = PHOTO_PATH.fullmatch(path)
+            if match and self.command in ("GET", "HEAD"):
+                return self.read_photo(self.token(), match.group(1))
             if path in ASSETS and self.command in ("GET", "HEAD"):
                 asset, category = ASSETS[path]
                 return self.finish_response((ROOT / asset).read_bytes(), 200, category)

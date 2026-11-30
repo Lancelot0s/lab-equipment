@@ -229,9 +229,10 @@ function requestPayload(s, user, kind, input) {
   return keys;
 }
 
-function submit(s, user, kind, input) {
+function submit(s, user, kind, input, photoId) {
   if (!own(kinds, kind)) fail('请选择有效的申请类型');
   const payload = requestPayload(s, user, kind, input);
+  if (kind === 'add' && photoId) payload.photoId = photoId;
   const reason = field(input.reason, '申请说明', 350, kind !== 'add' && kind !== 'fault');
   if (s.requests.some(r => r.status === 'pending' && r.authorId === user.id && r.kind === kind &&
     (payload.unitId ? r.payload.unitId === payload.unitId : payload.deviceId ? r.payload.deviceId === payload.deviceId : r.payload.title === payload.title))) {
@@ -255,7 +256,7 @@ function submit(s, user, kind, input) {
   }
 }
 
-export function mutate(s, user, action, body = {}) {
+export function mutate(s, user, action, body = {}, photoId) {
   const p = body || {};
   if (action === 'quick-return') {
     const result = apply(s, user, action, p);
@@ -263,7 +264,7 @@ export function mutate(s, user, action, body = {}) {
     return;
   }
   if (action === 'request') {
-    submit(s, user, p.kind, p.payload || {});
+    submit(s, user, p.kind, p.payload || {}, photoId);
     return;
   }
   if (action === 'review' || action === 'cancel') {

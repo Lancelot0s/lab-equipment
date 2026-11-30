@@ -3,7 +3,7 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { randomBytes, createHash, scryptSync, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, createHash, scryptSync, timingSafeEqual } from 'node:crypto';
 import { empty, fail, mutate, view } from './docs/lab-core.mjs';
 
 const host = process.env.LAB_HOST || '127.0.0.1';
@@ -17,6 +17,7 @@ mkdirSync(dataDir, { recursive: true });
 const db = new DatabaseSync(dataDir + '/lab.sqlite');
 db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL;');
 db.exec('CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires INTEGER NOT NULL);');
+db.exec('CREATE TABLE IF NOT EXISTS photos (id TEXT PRIMARY KEY, content BLOB NOT NULL)');
 db.prepare('INSERT OR IGNORE INTO workspace (id, data) VALUES (1, ?)').run(JSON.stringify(empty()));
 const get = db.prepare('SELECT data FROM workspace WHERE id = 1');
 const save = db.prepare('UPDATE workspace SET data = ? WHERE id = 1');
@@ -27,6 +28,10 @@ const digest = value => createHash('sha256').update(value).digest('hex');
 const setupCode = randomBytes(12).toString('hex');
 const sessionAge = 86_400;
 const attempts = new Map();
+const bodyLimit = 24_000;
+const photoLimit = 768 * 1024;
+const base64Limit = 4 * Math.ceil(photoLimit / 3);
+const photoPath = /^\/api\/workspace\/photo\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/;
 
 function records(fn) {
   db.exec('BEGIN IMMEDIATE');
@@ -81,19 +86,24 @@ function current(req, state) {
   return session && state.users.find(user => !user.disabled && user.id === session.user_id);
 }
 
-async function body(req) {
+async function body(req, withPhoto) {
   if (req.headers.origin && req.headers.origin !== origin) fail('请从系统页面发起操作', 403);
   if (req.headers['sec-fetch-site'] === 'cross-site') fail('请从系统页面发起操作', 403);
   if (!req.headers['content-type']?.startsWith('application/json')) fail('无效的请求格式', 415);
   const buffers = [];
+  const limit = bodyLimit + (withPhoto ? base64Limit : 0);
+  if (Number(req.headers['content-length']) > limit) fail('提交内容过长', 413);
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 24_000) fail('提交内容过长', 413);
+    if (size > limit) fail('提交内容过长', 413);
     buffers.push(chunk);
   }
   const parsed = JSON.parse(Buffer.concat(buffers).toString('utf8'));
   if (!parsed || typeof parsed.action !== 'string') fail('无效的操作');
+  if (withPhoto && size - (typeof parsed.body?.photo === 'string' ? parsed.body.photo.length : 0) > bodyLimit) {
+    fail('提交内容过长', 413);
+  }
   return parsed;
 }
 
@@ -102,16 +112,50 @@ function response(res, data, status = 200) {
   res.end(JSON.stringify(data));
 }
 
-async function api(req, res) {
+function readPhoto(req, res, id) {
+  const state = before();
+  const user = current(req, state);
+  if (!user) fail('请重新登录', 401);
+  const visible = view(state, user);
+  if (!visible.devices?.some(d => d.photoId === id) && !visible.requests?.some(r => r.payload.photoId === id)) {
+    fail('找不到设备照片', 404);
+  }
+  const photo = db.prepare('SELECT content FROM photos WHERE id = ?').get(id);
+  if (!photo) fail('找不到设备照片', 404);
+  res.writeHead(200, { 'content-type': 'image/jpeg', 'content-length': photo.content.length, 'cache-control': 'private, no-store' });
+  res.end(req.method === 'HEAD' ? undefined : photo.content);
+}
+
+function decodePhoto(action, p) {
+  if (action !== 'request' || p?.kind !== 'add') fail('只能为新增设备申请上传照片');
+  const encoded = p.photo;
+  if (typeof encoded !== 'string' || !encoded || encoded.length > base64Limit || !/^[A-Za-z0-9+/]+={0,2}$/.test(encoded)) {
+    fail('设备照片无效或超过大小限制');
+  }
+  const bytes = Buffer.from(encoded, 'base64');
+  if (bytes.length < 5 || bytes.length > photoLimit || bytes.toString('base64') !== encoded
+    || bytes.readUIntBE(0, 3) !== 0xffd8ff || bytes.readUInt16BE(bytes.length - 2) !== 0xffd9) {
+    fail('设备照片无效或超过大小限制');
+  }
+  return bytes;
+}
+
+async function api(req, res, withPhoto = false) {
   const mode = 'local';
-  if (req.method === 'GET') {
+  if (!withPhoto && req.method === 'GET') {
     const state = before();
     const user = current(req, state);
     if (!user) return response(res, { mode, setup: !state.users.length }, 401);
     return response(res, { mode, ...view(state, user) });
   }
   if (req.method !== 'POST') return response(res, { error: '不支持的请求方式' }, 405);
-  const { action, body: p = {} } = await body(req);
+  if (withPhoto) {
+    const user = current(req, before());
+    if (!user) fail('请重新登录', 401);
+    if (user.mustChangePassword) fail('请先修改初始密码', 403);
+  }
+  const { action, body: p = {} } = await body(req, withPhoto);
+  const photo = withPhoto ? decodePhoto(action, p) : null;
   if (action === 'setup') {
     throttle(req);
     if (p.code !== setupCode) fail('初始化代码不正确', 403);
@@ -155,11 +199,13 @@ async function api(req, res) {
       setSession(res, user);
       return view(state, user);
     }
-    const parameters = { ...p, credential: undefined };
+    const parameters = { ...p, photo: undefined, credential: undefined };
     if (action === 'account' && user.role === 'super') {
       if (!p.id || p.password) parameters.credential = passwordHash(p.password);
     }
-    mutate(state, user, action, parameters);
+    const photoId = photo ? randomUUID() : undefined;
+    mutate(state, user, action, parameters, photoId);
+    if (photoId) db.prepare('INSERT INTO photos (id, content) VALUES (?, ?)').run(photoId, photo);
     if (action === 'account' && p.id && (p.disabled || parameters.credential)) {
       db.prepare('DELETE FROM sessions WHERE user_id = ?').run(p.id);
     }
@@ -185,6 +231,9 @@ const server = createServer(async (req, res) => {
   try {
     const pathname = new URL(req.url, origin).pathname;
     if (pathname === '/api/workspace') return await api(req, res);
+    if (pathname === '/api/workspace/add-with-photo') return await api(req, res, true);
+    const id = pathname.match(photoPath)?.[1];
+    if (id && ['GET', 'HEAD'].includes(req.method)) return readPhoto(req, res, id);
     const file = paths[pathname];
     if (!file || !['GET', 'HEAD'].includes(req.method)) {
       res.writeHead(404);

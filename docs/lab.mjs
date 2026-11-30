@@ -1,6 +1,9 @@
 import { roles, states, kinds, outcomes, canReview, canReviewRequest, mutate, view, deviceLabels, purchaseLabels, loanKinds, priceText, statDay } from './lab-core.mjs';
 import { sample } from './lab-demo.mjs';
 
+const photoTypes = ['image/jpeg', 'image/png', 'image/webp'];
+const photoBase64Limit = 4 * 768 * 1024 / 3;
+
 const glyphs = {
   grid: '<rect x="3" y="3" width="7" height="7" rx="1.3"/><rect x="14" y="3" width="7" height="7" rx="1.3"/><rect x="3" y="14" width="7" height="7" rx="1.3"/><rect x="14" y="14" width="7" height="7" rx="1.3"/>',
   file: '<path d="M13 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V10z"/><path d="M13 3v7h7M8 14h8m-8 3h5"/>',
@@ -101,7 +104,8 @@ function toast(text, error = false) {
 }
 
 async function api(action, body) {
-  const response = await fetch('/api/workspace', action ? {
+  const path = body?.photo ? '/api/workspace/add-with-photo' : '/api/workspace';
+  const response = await fetch(path, action ? {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, body }),
   } : { cache: 'no-store' });
   const output = await response.json();
@@ -163,9 +167,20 @@ async function write(action, body, message, done) {
     if (demo) {
       const proposed = structuredClone(demoData);
       const user = proposed.users.find(u => u.id === data.user.id);
-      mutate(proposed, user, action, body);
+      const { photo, ...fields } = body;
+      const photoId = photo ? crypto.randomUUID() : undefined;
+      if (photoId) {
+        proposed.photos ||= {};
+        proposed.photos[photoId] = photo;
+      }
+      mutate(proposed, user, action, fields, photoId);
+      try {
+        sessionStorage.setItem(demoKey, JSON.stringify(proposed));
+      } catch (error) {
+        if (error.name === 'QuotaExceededError') throw new Error('演示存储空间不足，请移除照片后重试。');
+        throw error;
+      }
       demoData = proposed;
-      sessionStorage.setItem(demoKey, JSON.stringify(demoData));
       data = demoView();
     } else {
       const result = await api(action, body);
@@ -554,6 +569,79 @@ function purchaseDetails(d, u) {
   modal(u ? '单件采购详情' : '采购详情', d.title + ' · ' + (u?.code || d.code), details + separate,
     (u ? button('整组采购详情', 'file', 'purchase', keyed(d)) : '') + button('关闭', null, 'close-modal'));
 }
+
+async function preparePhoto(file) {
+  if (!photoTypes.includes(file.type)) throw new Error('请选择 JPG、PNG 或 WebP 照片。');
+  if (file.size > 15 * 1024 * 1024) throw new Error('请选择 15 MB 以内的照片。');
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    throw new Error('无法读取这张照片，请换一张重试。');
+  }
+  try {
+    const canvas = document.createElement('canvas');
+    const context = canvas.getContext('2d', { alpha: false });
+    const scale = Math.min(1, 1600 / Math.max(bitmap.width, bitmap.height));
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+    context.fillStyle = '#ffffff';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+    for (const quality of [0.85, 0.7, 0.55, 0.4]) {
+      const encoded = canvas.toDataURL('image/jpeg', quality);
+      if (!encoded.startsWith('data:image/jpeg;base64,')) break;
+      const photo = encoded.slice('data:image/jpeg;base64,'.length);
+      if (photo.length <= photoBase64Limit) return photo;
+    }
+    throw new Error('照片压缩后仍过大，请换一张重试。');
+  } finally {
+    bitmap.close();
+  }
+}
+
+async function selectPhoto(input) {
+  const draft = dialogData;
+  const file = input.files[0];
+  const section = input.closest('section');
+  const status = section.querySelector('[data-photo-status]');
+  const preview = section.querySelector('img');
+  const remove = section.querySelector('[data-action="remove-photo"]');
+  draft.photo = '';
+  draft.photoError = '';
+  draft.photoPending = Boolean(file);
+  preview.hidden = true;
+  preview.removeAttribute('src');
+  remove.hidden = !file;
+  status.textContent = file ? '正在处理照片…' : '';
+  input.form.querySelector('.form-error').textContent = '';
+  if (!file) return;
+  try {
+    const photo = await preparePhoto(file);
+    if (!dialog.open || dialogData !== draft || input.files[0] !== file) return;
+    draft.photo = photo;
+    preview.src = 'data:image/jpeg;base64,' + photo;
+    preview.hidden = false;
+    status.textContent = '已选照片';
+  } catch (error) {
+    if (!dialog.open || dialogData !== draft || input.files[0] !== file) return;
+    draft.photoError = error.message;
+    status.textContent = draft.photoError;
+    input.value = '';
+  }
+  draft.photoPending = false;
+}
+
+function photoDetails(id) {
+  if (!id) return '';
+  const photo = demo ? demoData.photos?.[id] : null;
+  if (demo && !photo) return '';
+  const source = demo ? 'data:image/jpeg;base64,' + photo : '/api/workspace/photo/' + encodeURIComponent(id);
+  const image = '<img src="' + esc(source) + '" alt="设备照片">';
+  const body = demo ? image : '<a href="' + esc(source) + '" target="_blank" rel="noopener" aria-label="打开设备照片">' + image + '</a>';
+  return '<figure class="equipment-photo"><figcaption>设备照片</figcaption>' + body + '</figure>';
+}
+
 function deviceForm(d) {
   dialogData = { d };
   const adding = !d;
@@ -574,6 +662,11 @@ function deviceForm(d) {
     + field('备注', 'note', d?.note, { area: true, wide: true, required: false })
     + '<section class="wide record-fields"><h3>采购信息</h3><div class="form-grid">'
     + procurementFields({ ...d, buyer: d?.buyer || data.user.name }) + '</div></section>'
+    + (adding ? '<section class="wide record-fields equipment-photo"><label for="equipment-photo-input">设备照片（选填）</label>'
+      + '<input id="equipment-photo-input" type="file" accept="' + photoTypes.join(',') + '" data-photo-input aria-describedby="equipment-photo-hint">'
+      + '<p class="form-hint" id="equipment-photo-hint">可上传一张 JPG、PNG 或 WebP 照片，原图不超过 15 MB。</p>'
+      + '<p class="photo-status" data-photo-status role="status"></p><img alt="待提交的设备照片" hidden>'
+      + '<button type="button" class="btn" data-action="remove-photo" hidden>移除照片</button></section>' : '')
     + (!direct ? field('申请说明', 'reason', '', { area: true, wide: true, max: 350, required: !adding }) : '')
     + '</div>' + (!adding ? '<p class="form-hint">增加数量会生成新的单件编号。减少数量会按编号由大到小移出空闲单件。</p>' : '');
   modal(title, adding ? '审核通过后，设备入库并生成单件编号。' : d.code + ' · ' + d.title, content,
@@ -588,7 +681,7 @@ function deviceMenu(d) {
       + (d.units.some(u => u.state === 'idle') ? button('申请', null, 'borrow', attrs, 'primary') : ''));
   modal(d.title, d.code, definition([['购买人', d.buyer], ['数量', String(d.units.length) + ' 件'], ['存放位置', d.location],
     ['所属项目', d.project], ['设备管理员', d.managerName], ['备注', d.note]])
-    + '<div class="detail-badges">' + groupedStatus(d) + '</div>', items);
+    + '<div class="detail-badges">' + groupedStatus(d) + '</div>' + photoDetails(d.photoId), items);
 }
 function unitMenu(d, u) {
   const attrs = keyed(d, u);
@@ -691,7 +784,7 @@ function requestDetail(r) {
   }
   const revoke = pending && (isOwn || data.user.role === 'super') ? button('撤回申请', null, 'request-cancel', 'data-id="' + esc(r.id) + '"') : '';
   dialogData = { r };
-  modal(kinds[r.kind], r.target, definition(fields) + (canAct && pending ? '<div class="form-grid review-field">'
+  modal(kinds[r.kind], r.target, definition(fields) + photoDetails(r.payload.photoId) + (canAct && pending ? '<div class="form-grid review-field">'
     + field('审核意见', 'comment', '', { wide: true, area: true, required: false, max: 350, placeholder: '驳回时请填写原因' }) + '</div>' : ''),
     canAct && pending ? revoke + '<button type="submit" class="btn warn" name="result" value="rejected">驳回</button>'
       + '<button type="submit" class="btn primary" name="result" value="approved">通过申请</button>' : revoke || button('关闭', null, 'close-modal'), canAct && pending ? 'review' : '');
@@ -802,6 +895,11 @@ document.addEventListener('click', event => {
   const action = clicked.dataset.action;
   const key = clicked.dataset.id;
   if (action === 'close-modal') return dialog.close();
+  if (action === 'remove-photo') {
+    const input = dialog.querySelector('[data-photo-input]');
+    input.value = '';
+    return selectPhoto(input);
+  }
   if (action === 'reload') return load();
   if (action === 'logout') return write('logout', {});
   if (!data) return;
@@ -877,6 +975,7 @@ document.addEventListener('compositionend', event => {
 });
 document.addEventListener('change', event => {
   const element = event.target;
+  if (element.hasAttribute('data-photo-input')) return selectPhoto(element);
   const usageKey = element.dataset.usageFilter;
   if (usageKey && Object.hasOwn(usageFilters, usageKey)) {
     usageFilters[usageKey] = element.value;
@@ -905,9 +1004,14 @@ document.addEventListener('submit', event => {
   if (form.dataset.auth) return write(form.dataset.auth, p, form.dataset.auth === 'setup' ? '已创建超级管理员' : '');
   const { d, u, r, kind, direct, action } = dialogData;
   if (form.dataset.form === 'device') {
+    const { photo, photoPending, photoError } = dialogData;
+    if (photoPending || photoError) {
+      form.querySelector('.form-error').textContent = photoPending ? '照片正在处理，请稍候。' : photoError;
+      return;
+    }
     if (d) Object.assign(p, { deviceId: d.id, version: d.version });
     return d && data.user.role === 'super' ? write('edit', p, '设备台账已更新')
-      : write('request', { kind: d ? 'edit' : 'add', payload: p }, '申请已提交，等待审核');
+      : write('request', { kind: d ? 'edit' : 'add', payload: p, photo: photo || undefined }, '申请已提交，等待审核');
   }
   if (form.dataset.form === 'unit') {
     Object.assign(p, { deviceId: d.id, unitId: p.unitId || u?.id, version: u?.version });
