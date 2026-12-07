@@ -173,6 +173,7 @@ tr:last-child td { border-bottom: none; }
 .badge.fault, .badge.rejected { background: #faece8; color: #9d4333; }
 .badge.pending { background: #fff2d9; color: #825519; }
 .count-cell { font-weight: 710; color: #39352b; font-size: .89rem; }
+.count-cell small { font-size: .76rem; font-weight: 600; color: var(--muted); }
 .project-tag { display: inline-block; border-radius: 5px; background: #f5f3ee; padding: 3px 7px; color: #625e52; white-space: nowrap; font-size: .79rem; }
 .row-action { text-align: center; }
 .expanded-row td { padding: 0 16px 9px 44px; height: auto; border-bottom: 1px solid #efede7; }
@@ -332,7 +333,6 @@ figure.equipment-photo { margin: 12px 0 0; }
   .inventory-table .device-row td:nth-child(2) { grid-column: 2 / 4; }
   .inventory-table .device-row td:nth-child(3) { grid-column: 2 / 4; }
   .inventory-table .device-row td:nth-child(4) { grid-column: 4; grid-row: 2; text-align: center; }
-  .inventory-table .device-row td:nth-child(4) .count-cell::after { content: ' 件'; font-size: .71rem; color: var(--muted); white-space: nowrap; }
   .inventory-table .device-row td:nth-child(5) { grid-column: 2; grid-row: 3; }
   .inventory-table .device-row td:nth-child(6) { grid-column: 2 / 5; grid-row: 4; }
   .inventory-table .device-row td:nth-child(7) { grid-column: 3 / 5; grid-row: 3; }

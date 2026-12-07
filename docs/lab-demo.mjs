@@ -19,6 +19,7 @@ export function sample() {
     ['数显磁力搅拌器', '陈宇', 3, 'B区 · 试验台 03', '溶液制备', ''],
     ['光学显微镜', '周宁', 2, 'A区 · 光学测量室', '光谱分析', ''],
     ['便携式数据采集仪', '何明', 3, 'C区 · 仪器柜 01', '材料表征', '配套信号线存放在仪器柜'],
+    ['镊子', '陈宇', 2, 'A区 · 工具柜', '样品前处理', '取用后放回工具柜'],
   ];
   for (const [index, [title, buyer, count, location, project, note]] of assets.entries()) {
     mutate(s, admin, 'request', { kind: 'add', payload: { title, buyer, count, location, project, note,
@@ -28,6 +29,8 @@ export function sample() {
     mutate(s, superuser, 'review', { id: s.requests[0].id, result: 'approved' });
   }
   s.devices.reverse();
+  const tweezers = s.devices[8];
+  mutate(s, superuser, 'edit', { ...tweezers, deviceId: tweezers.id, count: tweezers.units.length, quantityUnit: '把', quickCheckout: true });
   const offset = (days, hours = 0) => new Date(Date.now() - (days * 24 + hours) * 3_600_000).toISOString();
   const historicalUse = (d, unit, holder, time) => {
     const target = d.title + ' / ' + unit.code;

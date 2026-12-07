@@ -4,7 +4,7 @@ export const kinds = { borrow: '长期使用申请', add: '新增设备', edit: 
 export const outcomes = { pending: '待审核', approved: '已通过', rejected: '已驳回', cancelled: '已撤回' };
 export const purchaseLabels = { buyer: '购买人', purchasedOn: '购买日期', purchaseApprover: '购买审批人',
   fundingProject: '采购经费项目', unitPriceCents: '单价（元）' };
-export const deviceLabels = { title: '设备名称', count: '数量', location: '存放位置', project: '所属项目',
+export const deviceLabels = { title: '设备名称', count: '数量', quantityUnit: '计量单位', location: '存放位置', project: '所属项目',
   managerId: '设备管理员', externalManager: '未注册的设备管理员', note: '备注', ...purchaseLabels };
 export const loanKinds = { quick: '临时取用', long: '长期使用', manual: '管理员登记' };
 export const priceText = cents => Number.isSafeInteger(cents) && cents >= 0
@@ -67,6 +67,7 @@ function procurement(p, defaults = {}) {
 
 const canAssignDevice = user => Boolean(user && !user.disabled && !user.hideFromDeviceManagers);
 export const canMaintain = (user, device) => canReview(user) || device.managerId === user.id;
+export const deviceUnit = d => d.quantityUnit || '件';
 
 function checkManager(s, managerId, previous) {
   if (!managerId || managerId === previous) return;
@@ -80,7 +81,8 @@ function details(s, p, d = {}) {
   checkManager(s, managerId, d.managerId);
   return {
     title: field(p.title, '设备名称', 100), ...procurement(p, d),
-    count, location: field(p.location, '存放位置', 100), project: field(p.project, '所属项目', 100),
+    count, quantityUnit: field(p.quantityUnit ?? d.quantityUnit, '计量单位', 20, false) || '件',
+    location: field(p.location, '存放位置', 100), project: field(p.project, '所属项目', 100),
     note: field(p.note, '备注', 600, false), managerId,
     externalManager: managerId ? '' : field(p.externalManager ?? d.externalManager, '未注册的设备管理员', 60, false),
   };
@@ -202,7 +204,7 @@ function apply(s, user, kind, payload) {
   if (kind === 'add') {
     p = availableDeviceManager(s, p);
     checkManager(s, p.managerId);
-    return { target: targetOf(writeDevice(s, p)), detail: '登记 ' + p.count + ' 件 · ' + p.location };
+    return { target: targetOf(writeDevice(s, p)), detail: '登记 ' + p.count + ' ' + deviceUnit(p) + ' · ' + p.location };
   }
   const d = getDevice(s, p.deviceId);
   if (kind === 'edit') {
@@ -213,6 +215,7 @@ function apply(s, user, kind, payload) {
     const display = (key, value) => {
       if (key === 'managerId') return name(s, value) || '—';
       if (key === 'unitPriceCents') return priceText(value) || '—';
+      if (key === 'quantityUnit') return value || '件';
       return value || '—';
     };
     const changes = Object.keys(deviceLabels).filter(key => own(p, key) && display(key, before[key]) !== display(key, p[key]));
@@ -220,11 +223,13 @@ function apply(s, user, kind, payload) {
   }
   const unit = getUnit(d, p.unitId);
   const prior = states[unit.state] + (unit.userId ? ' · ' + name(s, unit.userId) : '') + (unit.issue ? ' · ' + unit.issue : '');
-  if (kind === 'borrow') {
+  if (kind === 'borrow' || kind === 'quick-borrow') {
+    if (kind === 'quick-borrow' && d.quickCheckout !== true) fail('该设备需提交领用申请', 403);
+    if (kind === 'quick-borrow' && p.version === undefined) fail('请重新打开单件详情', 409);
     if (p.version !== undefined && p.version !== unit.version) fail('单件已变更，请驳回并重新申请领用', 409);
     if (unit.state !== 'idle') fail('这件设备已不可领用，请选择其他空闲单件', 409);
     Object.assign(unit, { state: 'use', userId: user.id, issue: '', since: now(),
-      loanMode: 'long', dueOn: p.dueOn || '' });
+      loanMode: kind === 'quick-borrow' ? 'quick' : 'long', dueOn: kind === 'quick-borrow' ? '' : p.dueOn || '' });
   } else if (kind === 'return' || kind === 'quick-return') {
     if (p.version !== undefined && p.version !== unit.version) fail('单件已变更，请重新提交归还', 409);
     if (unit.state !== 'use' || unit.userId !== user.id) fail('该设备已不在你的领用名下', 409);
@@ -255,8 +260,10 @@ function requestPayload(s, user, kind, input) {
     return { ...details(s, input, d), deviceId: d.id, version: d.version };
   }
   const u = getUnit(d, input.unitId);
+  if (kind === 'borrow' && d.quickCheckout === true) fail('该设备可直接登记领用，请刷新台账', 409);
   if (kind === 'borrow' && u.state !== 'idle') fail('请选择空闲单件');
   if (kind === 'return' && (u.state !== 'use' || u.userId !== user.id)) fail('请选择你正在使用的设备');
+  if (kind === 'return' && u.loanMode === 'quick') fail('该设备可直接归还');
   if (['unit', 'fault'].includes(kind) && input.version !== u.version) fail('单件信息已更新，请重新打开表单', 409);
   const keys = { deviceId: d.id, unitId: u.id, version: u.version };
   if (kind === 'fault') return { ...keys, issue: field(input.issue, '异常情况', 350) };
@@ -316,8 +323,8 @@ export function planImport(s, rows) {
     const device = existing[0];
     if (pending.has(key)) Object.assign(entry, { status: 'conflict', message: '有相同的新增设备申请待审批' });
     else if (!device) Object.assign(entry, { status: 'new', message: '可新增' });
-    else if (existing.length === 1 && !device.archived && units(device).length === entry.row.count) {
-      Object.assign(entry, { status: 'existing', message: '台账已有同组同数量记录 · ' + codes });
+    else if (existing.length === 1 && (!device.archived || device.stockTransferId) && units(device).length === entry.row.count) {
+      Object.assign(entry, { status: 'existing', message: (device.stockTransferId ? '已转入耗材库存 · ' : '台账已有同组同数量记录 · ') + codes });
     } else Object.assign(entry, { status: 'conflict', message: '同组台账记录需要确认 · ' + codes });
   }
   const groups = [...entries.values()];
@@ -368,9 +375,38 @@ function changeStock(s, user, action, p) {
     amount + item.unit + ' · 结余 ' + next + item.unit + (note ? ' · ' + note : ''));
 }
 
+function transferDeviceToStock(s, user, p) {
+  const d = getDevice(s, p.id);
+  const active = units(d);
+  if (p.version !== d.version || p.count !== active.length) fail('台账数量或设备资料已更新，请重新核对', 409);
+  if (!active.length || active.some(u => u.state !== 'idle')) fail('所有单件空闲时才可转入耗材', 409);
+  if (s.requests.some(r => r.status === 'pending' && r.payload.deviceId === d.id)) fail('请先处理关联的待审核申请', 409);
+  const locations = new Set(active.map(u => u.location || d.location));
+  if (locations.size !== 1) fail('单件分布在多个位置，请先核对并统一存放位置', 409);
+  const [location] = locations;
+  const unit = field(p.unit ?? deviceUnit(d), '计量单位', 20);
+  const min = stockInteger(p.min ?? 0, '提醒阈值');
+  if ((s.consumables || []).some(c => c.title === d.title && c.location === location)) {
+    fail('同一位置已有同名耗材，请核对库存后处理', 409);
+  }
+  changeStock(s, user, 'stock-item', { title: d.title, location, unit, min });
+  const item = s.consumables[0];
+  item.sourceDeviceCode = d.code;
+  changeStock(s, user, 'stock-in', { id: item.id, amount: active.length, note: '从设备台账转入 · ' + d.code });
+  Object.assign(d, { archived: true, stockTransferId: item.id, quantityUnit: unit, version: d.version + 1 });
+  audit(s, user, '设备转入耗材库存', targetOf(d), d.code + ' · ' + active.length + ' ' + unit + ' · ' + location);
+}
+
 export function mutate(s, user, action, body = {}, photoId) {
   const p = body || {};
   if (['stock-item', 'stock-in', 'stock-out'].includes(action)) return changeStock(s, user, action, p);
+  if (action === 'quick-borrow') {
+    const detail = field(p.note, '用途或备注', 350, false);
+    const result = apply(s, user, action, p);
+    audit(s, user, '登记临时取用', result.target, [result.detail, detail].filter(Boolean).join('；'),
+      { deviceId: p.deviceId, userId: user.id, mode: 'quick' });
+    return;
+  }
   if (action === 'maintenance') {
     const d = getDevice(s, p.deviceId);
     const u = getUnit(d, p.unitId);
@@ -423,6 +459,7 @@ export function mutate(s, user, action, body = {}, photoId) {
     return;
   }
   if (user.role !== 'super') fail('没有执行此操作的权限', 403);
+  if (action === 'stock-transfer') return transferDeviceToStock(s, user, p);
   if (action === 'import-devices') {
     const plan = planImport(s, p.rows);
     if (plan.errors.length || plan.groups.some(e => e.status === 'conflict') || !plan.newUnits) fail('请先核对导入预览', 409);
@@ -431,12 +468,21 @@ export function mutate(s, user, action, body = {}, photoId) {
     for (const { row, status, lines } of plan.groups) {
       if (status !== 'new') continue;
       const d = writeDevice(s, row);
-      audit(s, user, '批量录入设备', targetOf(d), source + ' · 第 ' + lines.join('、') + ' 行 · ' + row.count + ' 件');
+      audit(s, user, '批量录入设备', targetOf(d), source + ' · 第 ' + lines.join('、') + ' 行 · ' + row.count + ' ' + deviceUnit(row));
     }
     return;
   }
   if (action === 'edit') {
+    const d = getDevice(s, p.deviceId);
+    const previous = d.quickCheckout === true;
+    if (own(p, 'quickCheckout') && typeof p.quickCheckout !== 'boolean') fail('领用方式格式错误');
+    if (p.quickCheckout === true && !previous && s.requests.some(r => r.kind === 'borrow'
+      && r.status === 'pending' && r.payload.deviceId === d.id)) fail('请先处理这组设备的待审领用申请', 409);
     const result = apply(s, user, 'edit', requestPayload(s, user, 'edit', p));
+    if (own(p, 'quickCheckout') && previous !== p.quickCheckout) {
+      d.quickCheckout = p.quickCheckout;
+      audit(s, user, '修改领用方式', result.target, p.quickCheckout ? '免审批 · 直接登记领用' : '提交领用申请');
+    }
     audit(s, user, '修改设备', result.target, result.detail);
     refreshReviewers(s, p.deviceId);
     return;
@@ -474,6 +520,7 @@ export function mutate(s, user, action, body = {}, photoId) {
   if (action === 'restore') {
     const d = s.devices.find(item => item.id === p.id && item.archived);
     if (!d) fail('找不到这组已归档设备', 409);
+    if (d.stockTransferId) fail('这组记录已转入耗材库存，请在耗材库存管理数量', 409);
     d.archived = false;
     d.version++;
     audit(s, user, '恢复设备', d.title, '恢复 ' + units(d).length + ' 件设备');

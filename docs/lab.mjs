@@ -1,4 +1,4 @@
-import { roles, states, kinds, outcomes, canReview, canMaintain, mutate, view, deviceLabels, purchaseLabels, loanKinds, priceText, statDay, planImport } from './lab-core.mjs';
+import { roles, states, kinds, outcomes, canReview, canMaintain, mutate, view, deviceLabels, deviceUnit, purchaseLabels, loanKinds, priceText, statDay, planImport } from './lab-core.mjs';
 import { sample } from './lab-demo.mjs';
 
 const photoTypes = ['image/jpeg', 'image/png', 'image/webp'];
@@ -217,6 +217,7 @@ const initial = name => esc(Array.from(name?.trim() || 'U')[0]);
 const findDevice = key => data.devices.find(d => d.id === key);
 const findUnit = (d, key) => d?.units.find(u => u.id === key);
 const keyed = (device, unit) => 'data-id="' + esc(device.id) + '"' + (unit ? ' data-unit="' + esc(unit.id) + '"' : '');
+const deviceCount = (d, count = d.units.length) => count + ' ' + deviceUnit(d);
 
 function navItem(key, symbol, count) {
   return '<a href="#' + key + '" class="nav-item' + (page() === key ? ' selected' : '') + '" '
@@ -333,19 +334,23 @@ function groupedStatus(d) {
 function unitAction(d, u) {
   if (d.archived) return '';
   const attrs = keyed(d, u);
-  if (u.state === 'idle') return button('申请', null, 'borrow', attrs, 'btn-flat');
+  if (u.state === 'idle') return checkoutButton(d, u, 'btn-flat');
   if (u.state !== 'use' || u.userId !== data.user.id) return '';
   const request = pendingReturn(u);
   if (request) return button('查看归还', null, 'request-detail', 'data-id="' + esc(request.id) + '"', 'btn-flat');
   return u.loanMode === 'quick' ? button('直接归还', null, 'quick-return', attrs, 'btn-flat')
     : button('申请归还', null, 'return', attrs, 'btn-flat');
 }
+function checkoutButton(d, u, style) {
+  return d.quickCheckout === true ? button('直接领用', null, 'quick-borrow', keyed(d, u), style)
+    : button('申请', null, 'borrow', keyed(d, u), style);
+}
 function loanLabel(u) {
   return u.loanMode === 'quick' ? '临时取用' : u.loanMode === 'long' ? '长期使用' : '领用';
 }
 function unitRows(d, found) {
-  const count = found.length === d.units.length ? found.length + ' 件' : '符合筛选 ' + found.length + ' / ' + d.units.length + ' 件';
-  return '<tr class="expanded-row"><td colspan="8"><div class="unit-panel"><p class="units-title">单件明细 <span>' + count + '</span></p>'
+  const count = found.length === d.units.length ? deviceCount(d) : '符合筛选 ' + found.length + ' / ' + deviceCount(d);
+  return '<tr class="expanded-row"><td colspan="8"><div class="unit-panel"><p class="units-title">单件明细 <span>' + esc(count) + '</span></p>'
     + found.map(u =>
       '<div class="unit-row"><span class="unit-code">' + esc(u.code) + '</span><span>' + badge(u.state, states[u.state]) + '</span>'
       + '<div class="unit-context"><strong>' + esc(u.state === 'use' ? u.userName : u.state === 'fault' ? u.issue : u.location || d.location) + '</strong>'
@@ -359,8 +364,10 @@ function deviceRow({ d, found }) {
   return '<tr class="device-row"><td class="expander-cell"><button type="button" class="expander' + (open ? ' open' : '') + '" data-action="expand" '
     + keyed(d) + ' aria-expanded="' + open + '" aria-label="' + (open ? '收起' : '展开') + esc(d.title) + '单件">' + icon('right', 15) + '</button></td>'
     + '<td><button type="button" class="device-name" data-action="expand" ' + keyed(d) + '><span class="device-icon">' + icon(equipmentGlyph(d.title), 20) + '</span>'
-    + '<span><strong>' + esc(d.title) + '</strong><small>' + esc(d.code + (d.managerName ? ' · 管理员 ' + d.managerName : '')) + '</small></span></button></td>'
-    + '<td data-label="状态"><div class="table-badges">' + groupedStatus(d) + '</div></td><td data-label="数量"><span class="count-cell">' + d.units.length + '</span></td>'
+    + '<span><strong>' + esc(d.title) + '</strong><small>' + esc(d.code + (d.managerName ? ' · 管理员 ' + d.managerName : '')
+      + (d.stockTransferId ? ' · 已转耗材' : !d.archived && d.quickCheckout === true ? ' · 免审批' : '')) + '</small></span></button></td>'
+    + '<td data-label="状态"><div class="table-badges">' + groupedStatus(d) + '</div></td><td data-label="数量"><span class="count-cell">'
+    + d.units.length + ' <small>' + esc(deviceUnit(d)) + '</small></span></td>'
     + '<td data-label="购买人"><button type="button" class="purchase-link" data-action="purchase" ' + keyed(d)
     + ' title="查看采购详情" aria-label="' + esc(d.title + '采购详情 · 购买人 ' + d.buyer) + '">' + esc(d.buyer) + '</button></td>'
     + '<td data-label="位置">' + esc(d.location) + '</td><td data-label="项目"><span class="project-tag">' + esc(d.project) + '</span></td>'
@@ -497,7 +504,8 @@ function stockPage() {
   const table = slice => '<table class="standard-table compact-table"><thead><tr><th>耗材</th><th>库存</th><th>提醒阈值</th><th>操作</th></tr></thead><tbody>'
     + slice.map(item => {
       const attrs = 'data-id="' + esc(item.id) + '"';
-      return '<tr><td><strong>' + esc(item.title) + '</strong><small>' + esc(item.location) + '</small></td><td data-label="库存"><strong>'
+      return '<tr><td><strong>' + esc(item.title) + '</strong><small>'
+        + esc(item.location + (item.sourceDeviceCode ? ' · 原台账 ' + item.sourceDeviceCode : '')) + '</small></td><td data-label="库存"><strong>'
         + esc(item.quantity + ' ' + item.unit) + '</strong> ' + (item.quantity <= item.min ? badge('pending', item.quantity ? '低库存' : '已用完') : '')
         + '</td><td data-label="提醒阈值">' + esc(item.min + ' ' + item.unit) + '</td><td><div class="stock-actions">'
         + (item.quantity ? button('领用', null, 'stock-out', attrs, 'btn-flat') : '')
@@ -803,7 +811,7 @@ async function labelForm(d, u) {
 function importForm(draft = {}) {
   dialogData = draft;
   const input = '<label class="form-field"><span>设备表格</span><input type="file" accept=".xlsx" data-import-file></label>';
-  const hint = '<p class="form-hint">读取首个可见工作表。表头需有设备名称、采购人、数量、存放位置、所属项目。每批最多 100 行。</p>';
+  const hint = '<p class="form-hint">读取首个可见工作表。表头需有设备名称、采购人、数量、存放位置、所属项目，可选填计量单位。每批最多 100 行。</p>';
   const header = input + hint + '<p class="form-hint" role="status">' + esc(draft.error || '') + '</p>';
   if (!draft.rows) return modal('批量导入设备', '', header, cancelButton);
   const rows = draft.rows.filter(r => !draft.excluded.has(r.line));
@@ -818,7 +826,7 @@ function importForm(draft = {}) {
   const errors = (plan?.errors || []).map(e => '<li>' + esc((e.line ? '第 ' + e.line + ' 行 · ' : '') + e.message) + '</li>').join('');
   const entries = (plan?.groups || []).map(({ row, lines, status, message }) =>
     '<li><div><strong>' + esc(row.title) + '</strong><small>' + esc(row.buyer + ' · ' + row.location + ' · ' + row.project) + '</small>'
-    + '<small>第 ' + lines.join('、') + ' 行 · ' + row.count + ' 件</small></div>'
+    + '<small>第 ' + lines.join('、') + ' 行 · ' + esc(deviceCount(row, row.count)) + '</small></div>'
     + badge(status === 'conflict' ? 'fault' : status === 'new' ? 'idle' : '', message) + '</li>').join('');
   modal('批量导入设备', draft.source + ' · ' + draft.sheet, header + repeats + summary
     + (errors ? '<ul class="import-errors">' + errors + '</ul>' : '') + '<ul class="import-preview">' + entries + '</ul>',
@@ -854,11 +862,14 @@ function deviceForm(d) {
   const content = '<div class="form-grid">'
     + field('设备名称', 'title', d?.title, { max: 100, wide: true, placeholder: '填写型号或常用名称' })
     + field('数量', 'count', d?.units.length || 1, { type: 'number' })
+    + field('计量单位', 'quantityUnit', deviceUnit(d || {}), { max: 20, placeholder: '件、台、把、支等' })
     + field('存放位置', 'location', d?.location, { max: 100, placeholder: '如 A区 · 试验台 01' })
     + field('所属项目', 'project', d?.project, { max: 100, placeholder: '填写所属项目' })
     + field('设备管理员', 'managerId', d?.managerId, { choices: managers, required: false })
     + '<div class="wide" data-external-manager' + (d?.managerId ? ' hidden' : '') + '>'
     + field('未注册的设备管理员', 'externalManager', d?.externalManager, { wide: true, required: false, max: 60 }) + '</div>'
+    + (direct ? field('领用方式', 'quickCheckout', d.quickCheckout === true ? 'direct' : 'approval',
+      { wide: true, choices: [['approval', '提交领用申请'], ['direct', '免审批 · 直接登记领用']] }) : '')
     + field('备注', 'note', d?.note, { area: true, wide: true, required: false })
     + '<section class="wide record-fields"><h3>采购信息</h3><div class="form-grid">'
     + procurementFields({ ...d, buyer: d?.buyer || data.user.name }) + '</div></section>'
@@ -875,12 +886,14 @@ function deviceForm(d) {
 function deviceMenu(d) {
   const attrs = keyed(d);
   const items = button('采购详情', 'file', 'purchase', attrs) + (d.archived
-    ? button('删除设备', null, 'delete-device', attrs, 'warn') + button('恢复设备', 'archive', 'restore-device', attrs, 'primary')
+    ? button('删除设备', null, 'delete-device', attrs, 'warn') + (d.stockTransferId
+      ? button('耗材库存', 'box', 'go-stock', '', 'primary') : button('恢复设备', 'archive', 'restore-device', attrs, 'primary'))
     : button(data.user.role === 'super' ? '编辑设备' : '申请修改', 'pencil', 'edit-device', attrs)
-      + (data.user.role === 'super' ? button('归档', 'archive', 'archive-device', attrs) : '')
-      + (d.units.some(u => u.state === 'idle') ? button('申请', null, 'borrow', attrs, 'primary') : ''));
-  modal(d.title, d.code, definition([['购买人', d.buyer], ['数量', String(d.units.length) + ' 件'], ['存放位置', d.location],
-    ['所属项目', d.project], ['设备管理员', d.managerName], ['备注', d.note]])
+      + (data.user.role === 'super' ? button('转入耗材', 'box', 'stock-transfer', attrs) + button('归档', 'archive', 'archive-device', attrs) : '')
+      + (d.units.some(u => u.state === 'idle') ? checkoutButton(d, null, 'primary') : ''));
+  modal(d.title, d.code, definition([['购买人', d.buyer], ['数量', deviceCount(d)], ['存放位置', d.location],
+    ['所属项目', d.project], ['设备管理员', d.managerName],
+    ['领用方式', d.stockTransferId ? '已转入耗材库存' : d.quickCheckout === true ? '免审批 · 直接登记领用' : '提交领用申请'], ['备注', d.note]])
     + '<div class="detail-badges">' + groupedStatus(d) + '</div>' + photoDetails(d.photoId), items);
 }
 function unitMenu(d, u) {
@@ -891,7 +904,7 @@ function unitMenu(d, u) {
     button(data.user.role === 'super' ? '编辑单件' : '申请修改单件', 'pencil', 'unit-edit', attrs)
     + button('申报异常', 'alert', 'fault', attrs)
     + (u.state === 'fault' && canMaintain(data.user, d) ? button('登记维修', 'pencil', 'unit-maintenance', attrs, 'primary') : '')
-    + (u.state === 'idle' ? button('申请', null, 'borrow', attrs, 'primary') : unitAction(d, u)));
+    + (u.state === 'idle' ? checkoutButton(d, u, 'primary') : unitAction(d, u)));
   modal(u.code, d.title, definition([['状态', states[u.state]], ['存放位置', u.location || d.location],
     ...(u.state === 'use' ? [['使用人', u.userName], ['使用方式', loanLabel(u)], ['开始时间', prettyTime(u.since, true)],
       ...(u.dueOn ? [['预计归还日期', u.dueOn]] : [])] : []),
@@ -954,6 +967,30 @@ function quickReturnForm(d, u) {
   dialogData = { d, u };
   modal('归还', d.title, definition([['单件编号', u.code], ['存放位置', u.location || d.location]]),
     cancelButton + confirmButton('确认归还'), 'quick-return');
+}
+
+function quickBorrowForm(d, u) {
+  const available = d.units.filter(item => item.state === 'idle');
+  if (!available.length || (u && !available.some(item => item.id === u.id))) {
+    return toast('这件设备已不可领用，请刷新后查看', true);
+  }
+  dialogData = { d, u };
+  const selected = u || (available.length === 1 ? available[0] : null);
+  const choices = [['', '请选择空闲单件'], ...available.map(item => [item.id, item.code + ' · ' + (item.location || d.location)])];
+  modal('直接领用', d.title, '<div class="form-grid">'
+    + field('领用单件', 'unitId', selected?.id || '', { wide: true, choices })
+    + field('用途或备注', 'note', '', { wide: true, area: true, required: false, max: 350 }) + '</div>',
+  cancelButton + confirmButton('确认领用'), 'quick-borrow');
+}
+
+function stockTransferForm(d) {
+  dialogData = { d };
+  const info = definition([['来源设备编号', d.code], ['当前数量', deviceCount(d)], ['存放位置', d.location]]);
+  const fields = field('计量单位', 'unit', deviceUnit(d), { max: 20 })
+    + field('低库存提醒阈值', 'min', 0, { type: 'number', min: 0, max: 1_000_000 });
+  modal('转入耗材库存', d.title, info + '<div class="form-grid review-field">' + fields
+    + '</div><p class="form-hint">库存按当前数量入库，原设备记录归档供查阅。</p>',
+    cancelButton + confirmButton('确认转入'), 'stock-transfer');
 }
 
 function requestDetail(r) {
@@ -1072,12 +1109,12 @@ function exportCsv() {
     const plain = String(value ?? '');
     return '"' + (/^[\s]*[=+\-@\t\r]/.test(plain) ? "'" + plain : plain).replaceAll('"', '""') + '"';
   };
-  const rows = [['设备名称', '设备组编号', '组内数量', '单件编号', '购买人', '状态', '使用人', '异常情况', '存放位置', '所属项目',
+  const rows = [['设备名称', '设备组编号', '组内数量', '计量单位', '单件编号', '购买人', '状态', '使用人', '异常情况', '存放位置', '所属项目',
     '设备备注', '单件备注', '购买日期', '购买审批人', '采购经费项目', '设备管理员', '使用方式', '预计归还日期', '单价（元）']];
   for (const { d, found } of records) {
     for (const u of found) {
       const p = u.purchase || d;
-      rows.push([d.title, d.code, d.units.length, u.code, p.buyer, states[u.state], u.userName, u.issue, u.location || d.location,
+      rows.push([d.title, d.code, d.units.length, deviceUnit(d), u.code, p.buyer, states[u.state], u.userName, u.issue, u.location || d.location,
         d.project, d.note, u.note, p.purchasedOn, p.purchaseApprover, p.fundingProject, d.managerName,
         u.state === 'use' ? loanLabel(u) : '', u.dueOn, priceText(p.unitPriceCents)]);
     }
@@ -1159,6 +1196,9 @@ document.addEventListener('click', event => {
     case 'unit-maintenance': maintenanceForm(d, u); break;
     case 'purchase': purchaseDetails(d, u); break;
     case 'quick-return': quickReturnForm(d, u); break;
+    case 'quick-borrow': quickBorrowForm(d, u); break;
+    case 'stock-transfer': stockTransferForm(d); break;
+    case 'go-stock': dialog.close(); navigate('stock'); break;
     case 'borrow': case 'return': case 'fault': unitForm(action, d, u); break;
     case 'unit-edit': unitForm('unit', d, u); break;
     case 'archive-device': confirmation('archive', d, '归档后设备将移出当前清单，可在归档页恢复。', '归档设备'); break;
@@ -1250,6 +1290,8 @@ document.addEventListener('submit', event => {
     return;
   }
   if (form.dataset.form === 'stock') return write(action, { ...p, id: item?.id }, '耗材记录已保存');
+  if (form.dataset.form === 'stock-transfer') return write('stock-transfer',
+    { ...p, id: d.id, version: d.version, count: d.units.length }, '已转入耗材库存');
   if (form.dataset.form === 'maintenance') return write('maintenance', { deviceId: d.id, unitId: u.id,
     version: u.version, note: p.note, restored: p.result === 'restored' }, '维修记录已保存');
   if (form.dataset.form === 'device') {
@@ -1259,7 +1301,7 @@ document.addEventListener('submit', event => {
       return;
     }
     if (d) Object.assign(p, { deviceId: d.id, version: d.version });
-    return d && data.user.role === 'super' ? write('edit', p, '设备台账已更新')
+    return d && data.user.role === 'super' ? write('edit', { ...p, quickCheckout: p.quickCheckout === 'direct' }, '设备台账已更新')
       : write('request', { kind: d ? 'edit' : 'add', payload: p, photo: photo || undefined }, '申请已提交，等待审核');
   }
   if (form.dataset.form === 'unit') {
@@ -1269,6 +1311,10 @@ document.addEventListener('submit', event => {
   }
   if (form.dataset.form === 'quick-return') {
     return write('quick-return', { deviceId: d.id, unitId: u.id, version: u.version }, '已归还');
+  }
+  if (form.dataset.form === 'quick-borrow') {
+    return write('quick-borrow', { deviceId: d.id, unitId: p.unitId,
+      version: findUnit(d, p.unitId)?.version, note: p.note }, '领用已登记');
   }
   if (form.dataset.form === 'delete-device') {
     return write('delete-device', { id: d.id, version: d.version, code: p.code.trim() }, '已删除归档设备');

@@ -70,6 +70,7 @@ function workbookArchive(buffer) {
 
 const columns = {
   '设备名称': 'title', '采购人': 'buyer', '购买人': 'buyer', '设备数量': 'count', '数量': 'count',
+  '单位': 'quantityUnit', '计量单位': 'quantityUnit', '数量单位': 'quantityUnit',
   '存放位置': 'location', '位置': 'location', '所属项目': 'project', '项目': 'project',
   '购买日期': 'purchasedOn', '采购日期': 'purchasedOn', '购买审批人': 'purchaseApprover',
   '采购经费项目': 'fundingProject', '单价': 'unitPrice', '单价(元)': 'unitPrice',
