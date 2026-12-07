@@ -1,4 +1,4 @@
-import { roles, states, kinds, outcomes, canReview, canReviewRequest, mutate, view, deviceLabels, purchaseLabels, loanKinds, priceText, statDay } from './lab-core.mjs';
+import { roles, states, kinds, outcomes, canReview, canMaintain, mutate, view, deviceLabels, purchaseLabels, loanKinds, priceText, statDay, planImport } from './lab-core.mjs';
 import { sample } from './lab-demo.mjs';
 
 const photoTypes = ['image/jpeg', 'image/png', 'image/webp'];
@@ -70,12 +70,16 @@ let dialogData = null;
 let dialogAnchor = null;
 let viewPage = 1;
 let secondaryPage = 1;
+let displayedDay = '';
+let openedUnitLink = '';
 const expanded = new Set();
-const filters = { q: '', state: '', project: '', location: '', archived: false };
+const filters = { q: '', state: '', project: '', location: '', manager: '', sort: '', archived: false };
 const listFilter = { q: '', status: 'all' };
+const loanFilters = { scope: 'all', status: 'all' };
 const usageFilters = { period: '30', project: '', scope: 'all' };
 const pageSize = 8;
-const titles = { devices: '设备台账', mine: '我的申请', approvals: '审批中心', usage: '使用统计', history: '历史记录', accounts: '账号管理', notices: '站内通知' };
+const titles = { devices: '设备台账', stock: '耗材库存', loans: '借用跟踪', mine: '我的申请', approvals: '审批中心',
+  usage: '使用统计', history: '历史记录', accounts: '账号管理', notices: '站内通知' };
 const rowTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 const fullTime = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
 const dateLabel = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'long', day: 'numeric', weekday: 'long' });
@@ -84,7 +88,7 @@ const byName = new Intl.Collator('zh-CN-u-co-stroke');
 const page = () => {
   const choice = location.hash.slice(1) || 'devices';
   if (!Object.hasOwn(titles, choice) || (choice === 'accounts' && data?.user.role !== 'super')
-    || (choice === 'approvals' && data && !canReview(data.user))) return 'devices';
+    || (choice === 'approvals' && !data?.approvalCenter)) return 'devices';
   return choice;
 };
 
@@ -104,7 +108,7 @@ function toast(text, error = false) {
 }
 
 async function api(action, body) {
-  const path = body?.photo ? '/api/workspace/add-with-photo' : '/api/workspace';
+  const path = body?.photo ? '/api/workspace/add-with-photo' : action === 'import-devices' ? '/api/workspace/import' : '/api/workspace';
   const response = await fetch(path, action ? {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action, body }),
   } : { cache: 'no-store' });
@@ -140,7 +144,7 @@ async function load(quiet = false) {
       data = result;
       auth = null;
       loadError = '';
-      if (changed && (!quiet || (!dialog.open && !composing))) render();
+      if ((changed || displayedDay !== statDay(Date.now())) && (!quiet || (!dialog.open && !composing))) render();
     } else if (!quiet || data) {
       data = null;
       auth = result;
@@ -221,13 +225,14 @@ function navItem(key, symbol, count) {
 }
 function shell(content) {
   const user = data.user;
-  const pending = data.requests.filter(r => r.status === 'pending' && canReviewRequest(user, r)).length;
+  const pending = data.requests.filter(r => r.canReview).length;
   const unread = data.notices.filter(n => !n.read).length;
   return '<div class="layout"><aside class="sidebar' + (mobileOpen ? ' mobile-open' : '') + '">'
     + '<a class="brand" href="#devices" aria-label="常志勇课题组资产与耗材数字化管理平台"><img src="./lab-mark.svg" width="42" height="42" alt="">'
     + '<span><small>常志勇课题组</small><strong>资产与耗材数字化管理平台</strong></span></a>'
     + '<nav aria-label="主导航"><div class="nav-group"><div class="nav-label">工作台</div>'
-    + navItem('devices', 'grid') + navItem('mine', 'file') + (canReview(user) ? navItem('approvals', 'checkList', pending) : '') + navItem('usage', 'chart')
+    + navItem('devices', 'grid') + navItem('stock', 'box') + navItem('loans', 'clock') + navItem('mine', 'file')
+    + (data.approvalCenter ? navItem('approvals', 'checkList', pending) : '') + navItem('usage', 'chart')
     + '</div><div class="nav-group"><div class="nav-label">管理</div>' + navItem('history', 'history')
     + (user.role === 'super' ? navItem('accounts', 'users') : '') + '</div></nav>'
     + '<div class="sidebar-bottom"><span class="workspace-icon">' + icon('box', 17) + '</span><span><strong>' + (demo ? '演示工作台' : '实验室工作台') + '</strong>'
@@ -268,15 +273,30 @@ function searchBox(key, query, placeholder) {
   return '<label class="search-wrap">' + icon('search', 19) + '<span class="visually-hidden">搜索</span><input type="text" role="searchbox" inputmode="search" data-search="' + key
     + '" placeholder="' + placeholder + '" value="' + esc(query) + '"></label>';
 }
-function filteredDevices() {
-  const query = filters.q.trim().toLowerCase();
-  return data.devices.filter(d => Boolean(d.archived) === filters.archived
-    && (!(filters.state || filters.location) || d.units.some(u => (!filters.state || u.state === filters.state)
-      && (!filters.location || (u.location || d.location) === filters.location)))
-    && (!filters.project || d.project === filters.project)
-    && (!query || [d.title, d.code, d.buyer, d.location, d.project, d.note, d.managerName, d.purchaseApprover,
-      d.fundingProject, d.purchasedOn, ...d.units.flatMap(u => [u.code, u.location, u.userName, u.issue, u.note,
-        ...Object.values(u.purchase || {})])].some(value => String(value ?? '').toLowerCase().includes(query))));
+const searchKey = value => String(value ?? '').normalize('NFKC').toLowerCase();
+const managerKey = d => d.managerId || (d.externalManager ? 'external:' + d.externalManager : 'unassigned');
+const codeOrder = (a, b) => a.localeCompare(b, 'en', { numeric: true });
+
+function filteredInventory() {
+  const query = searchKey(filters.q).trim();
+  const rows = [];
+  for (const d of data.devices) {
+    if (Boolean(d.archived) !== filters.archived || (filters.project && d.project !== filters.project)
+        || (filters.manager && managerKey(d) !== filters.manager)) continue;
+    const coversGroup = matches(query, [d.title, d.code, d.buyer, d.location, d.project, d.note, d.managerName,
+      d.purchaseApprover, d.fundingProject, d.purchasedOn]);
+    const found = d.units.filter(u => (!filters.state || u.state === filters.state)
+      && (!filters.location || (u.location || d.location) === filters.location)
+      && (coversGroup || matches(query, [u.code, u.location, u.userName, u.issue, u.note, ...Object.values(u.purchase || {})])));
+    if (found.length || (!d.units.length && !filters.state && !filters.location && coversGroup)) rows.push({ d, found });
+  }
+  const sorting = {
+    name: (a, b) => byName.compare(a.title, b.title) || codeOrder(a.code, b.code),
+    count: (a, b) => b.units.length - a.units.length || codeOrder(a.code, b.code),
+    code: (a, b) => codeOrder(a.code, b.code),
+  };
+  if (Object.hasOwn(sorting, filters.sort)) rows.sort((a, b) => sorting[filters.sort](a.d, b.d));
+  return rows;
 }
 function summary() {
   const available = data.devices.filter(d => !d.archived);
@@ -315,15 +335,18 @@ function unitAction(d, u) {
   const attrs = keyed(d, u);
   if (u.state === 'idle') return button('申请', null, 'borrow', attrs, 'btn-flat');
   if (u.state !== 'use' || u.userId !== data.user.id) return '';
+  const request = pendingReturn(u);
+  if (request) return button('查看归还', null, 'request-detail', 'data-id="' + esc(request.id) + '"', 'btn-flat');
   return u.loanMode === 'quick' ? button('直接归还', null, 'quick-return', attrs, 'btn-flat')
     : button('申请归还', null, 'return', attrs, 'btn-flat');
 }
 function loanLabel(u) {
   return u.loanMode === 'quick' ? '临时取用' : u.loanMode === 'long' ? '长期使用' : '领用';
 }
-function unitRows(d) {
-  return '<tr class="expanded-row"><td colspan="8"><div class="unit-panel"><p class="units-title">单件明细 <span>' + d.units.length + ' 件</span></p>'
-    + d.units.map(u =>
+function unitRows(d, found) {
+  const count = found.length === d.units.length ? found.length + ' 件' : '符合筛选 ' + found.length + ' / ' + d.units.length + ' 件';
+  return '<tr class="expanded-row"><td colspan="8"><div class="unit-panel"><p class="units-title">单件明细 <span>' + count + '</span></p>'
+    + found.map(u =>
       '<div class="unit-row"><span class="unit-code">' + esc(u.code) + '</span><span>' + badge(u.state, states[u.state]) + '</span>'
       + '<div class="unit-context"><strong>' + esc(u.state === 'use' ? u.userName : u.state === 'fault' ? u.issue : u.location || d.location) + '</strong>'
       + '<small>' + esc([u.state === 'use' ? loanLabel(u) + ' ' + prettyTime(u.since) : '', u.dueOn ? '预计归还 ' + u.dueOn : '',
@@ -331,7 +354,7 @@ function unitRows(d) {
       + '<div class="unit-actions">' + unitAction(d, u) + tool('单件详情与操作', 'more', 'unit-menu', keyed(d, u))
       + '</div></div>').join('') + '</div></td></tr>';
 }
-function deviceRow(d) {
+function deviceRow({ d, found }) {
   const open = expanded.has(d.id);
   return '<tr class="device-row"><td class="expander-cell"><button type="button" class="expander' + (open ? ' open' : '') + '" data-action="expand" '
     + keyed(d) + ' aria-expanded="' + open + '" aria-label="' + (open ? '收起' : '展开') + esc(d.title) + '单件">' + icon('right', 15) + '</button></td>'
@@ -341,7 +364,7 @@ function deviceRow(d) {
     + '<td data-label="购买人"><button type="button" class="purchase-link" data-action="purchase" ' + keyed(d)
     + ' title="查看采购详情" aria-label="' + esc(d.title + '采购详情 · 购买人 ' + d.buyer) + '">' + esc(d.buyer) + '</button></td>'
     + '<td data-label="位置">' + esc(d.location) + '</td><td data-label="项目"><span class="project-tag">' + esc(d.project) + '</span></td>'
-    + '<td class="row-action">' + tool('设备详情与操作', 'more', 'device-menu', keyed(d)) + '</td></tr>' + (open ? unitRows(d) : '');
+    + '<td class="row-action">' + tool('设备详情与操作', 'more', 'device-menu', keyed(d)) + '</td></tr>' + (open ? unitRows(d, found) : '');
 }
 function pagination(count, current, action, unit = '条记录') {
   const max = Math.max(1, Math.ceil(count / pageSize));
@@ -351,25 +374,32 @@ function pagination(count, current, action, unit = '条记录') {
 }
 
 function devicesPage() {
-  const visible = filteredDevices();
+  const visible = filteredInventory();
   viewPage = Math.max(1, Math.min(viewPage, Math.ceil(visible.length / pageSize)));
   const inArchive = filters.archived;
   const active = data.devices.filter(d => Boolean(d.archived) === inArchive);
   const projectOptions = [...new Set(active.map(d => d.project))].sort((a, b) => a.localeCompare(b, 'zh'));
   const locations = [...new Set(active.flatMap(d => [d.location, ...d.units.map(u => u.location).filter(Boolean)]))].sort((a, b) => a.localeCompare(b, 'zh'));
+  const managers = [...new Map(active.map(d => [managerKey(d), d.managerName || '未指定管理员']))]
+    .sort((a, b) => byName.compare(a[1], b[1]));
   const workspace = pages ? '<a class="btn" href="' + esc(workspaceUrl || './connection.html') + '">' + icon('switch', 16) + '正式台账</a>'
     + (workspaceUrl ? '<a class="btn btn-flat" href="./connection.html">首次访问</a>' : '') : '';
-  const actions = workspace + button('导出清单', 'download', 'export') + button('申请新增设备', 'plus', 'new-device', '', 'primary');
-  const hasFilters = filters.q || filters.state || filters.project || filters.location;
+  const actions = workspace + button('导出清单', 'download', 'export')
+    + (!inArchive && data.user.role === 'super' ? button('批量导入', 'file', 'import-open') : '')
+    + button('申请新增设备', 'plus', 'new-device', '', 'primary');
+  const hasFilters = filters.q || filters.state || filters.project || filters.location || filters.manager;
+  const unitCount = visible.reduce((total, row) => total + row.found.length, 0);
   return titleBlock('设备台账', '查看设备存量、单件状态和当前使用情况。', actions) + summary()
     + '<section class="panel inventory" aria-label="设备清单"><div class="panel-heading"><div><h2>' + (inArchive ? '已归档设备' : '设备清单')
-    + '</h2><span class="small-count">' + visible.length + ' 种</span></div>'
+    + '</h2><span class="small-count">' + visible.length + ' 种 · ' + unitCount + ' 件</span></div>'
     + (data.user.role === 'super' ? button(inArchive ? '返回设备清单' : '查看归档', 'archive', 'archive-toggle', '', 'btn-flat') : '') + '</div>'
-    + '<div class="filters">' + searchBox('devices', filters.q, '搜索设备、人员、项目…') + '<div class="filter-selects">'
+    + '<div class="filters">' + searchBox('devices', filters.q, '搜索设备、单件编号或人员…') + '<div class="filter-selects">'
     + selectFilter('state', '状态', [['', '全部状态'], ...Object.entries(states)])
     + selectFilter('project', '项目', [['', '全部项目'], ...projectOptions.map(v => [v, v])])
     + selectFilter('location', '位置', [['', '全部位置'], ...locations.map(v => [v, v])])
-    + (hasFilters ? button('清除', null, 'clear', '', 'btn-flat') : '') + '</div></div>'
+    + selectFilter('manager', '设备管理员', [['', '全部管理员'], ...managers])
+    + selectFilter('sort', '排序', [['', '台账顺序'], ['name', '按设备名称'], ['count', '按数量由多至少'], ['code', '按编号升序']])
+    + (hasFilters || filters.sort ? button('清除', null, 'clear', '', 'btn-flat') : '') + '</div></div>'
     + (visible.length ? '<div class="table-scroll"><table class="inventory-table"><thead><tr><th></th><th>设备名称</th><th>状态</th><th>数量</th><th>购买人</th><th>存放位置</th><th>所属项目</th><th>操作</th></tr></thead><tbody>'
       + visible.slice((viewPage - 1) * pageSize, viewPage * pageSize).map(deviceRow).join('') + '</tbody></table></div>'
       : emptyBlock('box', hasFilters ? '没有匹配的设备' : inArchive ? '暂无归档设备' : '台账还没有设备',
@@ -378,7 +408,7 @@ function devicesPage() {
     + pagination(visible.length, viewPage, 'device-page', '种设备') + '</section>';
 }
 function matches(query, values) {
-  return !query || values.some(v => String(v ?? '').toLowerCase().includes(query));
+  return !query || values.some(v => searchKey(v).includes(query));
 }
 function tab(key, label) {
   return '<button type="button" class="tab' + (listFilter.status === key ? ' current' : '') + '" data-action="list-tab" data-id="' + key + '">' + label + '</button>';
@@ -398,8 +428,8 @@ function requestsPage(isApproval) {
     + (isApproval ? '<th>申请人</th>' : '') + '<th>提交时间</th><th>状态</th><th>操作</th></tr></thead><tbody>'
     + rows.map(r => '<tr><td><strong>' + esc(r.target) + '</strong><small>' + esc(r.reason || r.payload.issue || '—') + '</small></td><td>' + kinds[r.kind] + '</td>'
     + (isApproval ? '<td>' + esc(r.author) + '</td>' : '') + '<td class="nowrap">' + prettyTime(r.time, true) + '</td>'
-    + '<td>' + badge(r.status, outcomes[r.status]) + '</td><td>' + button(isApproval && r.status === 'pending'
-      && canReviewRequest(data.user, r) ? '审核' : '查看', null, 'request-detail', 'data-id="' + esc(r.id) + '"', 'btn-flat') + '</td></tr>').join('')
+    + '<td>' + badge(r.status, outcomes[r.status]) + '</td><td>' + button(r.canReview ? '审核' : '查看',
+      null, 'request-detail', 'data-id="' + esc(r.id) + '"', 'btn-flat') + '</td></tr>').join('')
     + '</tbody></table>';
   return titleBlock(isApproval ? '审批中心' : '我的申请', isApproval ? '查看和处理设备领用、归还、入库及修改申请。' : '查看提交记录与审核意见，可撤回待审核申请。',
     isApproval ? '' : button('前往设备台账', 'grid', 'to-devices')) + '<section class="panel"><div class="list-toolbar"><div class="tabs">'
@@ -409,6 +439,82 @@ function requestsPage(isApproval) {
 }
 const dayMillis = 24 * 3_600_000;
 const periodOptions = [['7', '近 7 天'], ['30', '近 30 天'], ['90', '近 90 天'], ['all', '全部时间']];
+
+function pendingReturn(u) {
+  return data.requests.find(r => r.kind === 'return' && r.status === 'pending'
+    && r.authorId === u.userId && r.payload.unitId === u.id);
+}
+
+function dueStatus(date, today) {
+  const days = (Date.parse(date) - Date.parse(today)) / dayMillis;
+  if (!Number.isFinite(days)) return ['undated', '未填写', ''];
+  if (days < 0) return ['overdue', '逾期 ' + -days + ' 天', 'fault'];
+  if (days === 0) return ['soon', '今天到期', 'pending'];
+  if (days <= 3) return ['soon', days + ' 天后到期', 'pending'];
+  return ['later', '未到期', 'use'];
+}
+
+function loansPage() {
+  const staff = canReview(data.user);
+  const today = statDay(Date.now());
+  const mine = !staff || loanFilters.scope === 'mine';
+  const current = data.devices.filter(d => !d.archived).flatMap(d => d.units
+    .filter(u => u.state === 'use' && (!mine || u.userId === data.user.id))
+    .map(u => ({ d, u, due: dueStatus(u.dueOn, today), pending: pendingReturn(u) })));
+  current.sort((a, b) => (a.u.dueOn || '9999').localeCompare(b.u.dueOn || '9999') || codeOrder(a.u.code, b.u.code));
+  const query = searchKey(listFilter.q).trim();
+  const rows = current.filter(({ d, u, due, pending }) =>
+    (loanFilters.status === 'all' || due[0] === loanFilters.status || (loanFilters.status === 'return' && pending))
+    && matches(query, [d.title, u.code, u.userName, d.location, u.location, d.project]));
+  const buttons = [['all', '当前在用', current.length], ['overdue', '已逾期', current.filter(r => r.due[0] === 'overdue').length],
+    ['soon', '三天内到期', current.filter(r => r.due[0] === 'soon').length], ['return', '待归还审核', current.filter(r => r.pending).length]];
+  const toolbar = '<div class="list-toolbar loan-controls"><div class="tabs">'
+    + buttons.map(([status, label, count]) => '<button type="button" class="tab' + (loanFilters.status === status ? ' current' : '')
+      + '" aria-pressed="' + (loanFilters.status === status) + '" data-action="loan-tab" data-id="' + status + '">' + label + ' ' + count + '</button>').join('')
+    + '</div>' + (staff ? '<label class="select-wrap"><span class="visually-hidden">借用范围</span><select data-loan-scope>'
+      + options([['all', '全部成员'], ['mine', '我的借用']], loanFilters.scope) + '</select>' + icon('chevron', 15) + '</label>' : '')
+    + searchBox('list', listFilter.q, '搜索设备、单件或使用人…') + '</div>';
+  const table = slice => '<table class="standard-table compact-table"><thead><tr><th>设备 / 单件</th><th>使用人</th>'
+    + '<th>预计归还</th><th>操作</th></tr></thead><tbody>'
+    + slice.map(({ d, u, due, pending }) => '<tr><td><button type="button" class="purchase-link" data-action="unit-menu" '
+      + keyed(d, u) + '>' + esc(d.title) + '</button><small>' + esc(u.code + ' · ' + (u.location || d.location)) + '</small></td>'
+      + '<td data-label="使用人">' + esc(u.userName || '—') + '<small>' + esc(loanLabel(u)) + '</small></td>'
+      + '<td data-label="预计归还"><span class="loan-date">' + esc(u.dueOn || '—') + '</span>' + badge(due[2], due[1])
+      + (pending ? '<small>归还待审核</small>' : '') + '</td>'
+      + '<td>' + (pending?.canReview && pending.authorId !== data.user.id ? button('审核归还', null, 'request-detail',
+        'data-id="' + esc(pending.id) + '"', 'btn-flat') : unitAction(d, u)) + '</td></tr>').join('') + '</tbody></table>';
+  return titleBlock('借用跟踪', mine ? '查看我的在用设备、预计归还日期和归还进度。' : '查看在用设备及预计归还日期，优先跟进逾期单件。')
+    + '<section class="panel">' + toolbar + genericRows(rows, table, 'clock', '暂无匹配的在用设备') + '</section>';
+}
+
+function stockPage() {
+  const staff = canReview(data.user);
+  const query = searchKey(listFilter.q).trim();
+  const items = data.consumables || [];
+  const records = items.filter(item => (!listFilter.status || listFilter.status !== 'low' || item.quantity <= item.min)
+    && matches(query, [item.title, item.location]));
+  const low = items.filter(item => item.quantity <= item.min).length;
+  const table = slice => '<table class="standard-table compact-table"><thead><tr><th>耗材</th><th>库存</th><th>提醒阈值</th><th>操作</th></tr></thead><tbody>'
+    + slice.map(item => {
+      const attrs = 'data-id="' + esc(item.id) + '"';
+      return '<tr><td><strong>' + esc(item.title) + '</strong><small>' + esc(item.location) + '</small></td><td data-label="库存"><strong>'
+        + esc(item.quantity + ' ' + item.unit) + '</strong> ' + (item.quantity <= item.min ? badge('pending', item.quantity ? '低库存' : '已用完') : '')
+        + '</td><td data-label="提醒阈值">' + esc(item.min + ' ' + item.unit) + '</td><td><div class="stock-actions">'
+        + (item.quantity ? button('领用', null, 'stock-out', attrs, 'btn-flat') : '')
+        + (staff ? button('入库', null, 'stock-in', attrs, 'btn-flat') + button('编辑', null, 'stock-item', attrs, 'btn-flat') : '')
+        + '</div></td></tr>';
+    }).join('') + '</tbody></table>';
+  const movements = (data.stockMovements || []).slice(0, 8);
+  const recent = movements.length ? '<section class="panel stock-history"><div class="panel-heading"><h2>' + (staff ? '近期出入库' : '我的近期领用')
+    + '</h2><a class="btn btn-flat" href="#history">历史记录</a></div><ul class="stock-movements">'
+    + movements.map(m => '<li><div><strong>' + esc(m.title) + '</strong><small>' + esc(m.actor + ' · ' + prettyTime(m.time, true)
+      + (m.note ? ' · ' + m.note : '')) + '</small></div><span>' + esc((m.action === 'stock-out' ? '领用 ' : '入库 ') + m.amount + ' ' + m.unit)
+      + '<small>结余 ' + esc(m.next + ' ' + m.unit) + '</small></span></li>').join('') + '</ul></section>' : '';
+  return titleBlock('耗材库存', '登记耗材出入库，查看实时结余和低库存提醒。', staff ? button('新增耗材', 'plus', 'stock-item', '', 'primary') : '')
+    + '<section class="panel"><div class="list-toolbar"><div class="tabs">' + tab('all', '全部 ' + items.length) + tab('low', '低库存 ' + low)
+    + '</div>' + searchBox('list', listFilter.q, '搜索耗材或存放位置…') + '</div>'
+    + genericRows(records, table, 'box', '暂无匹配的耗材') + '</section>' + recent;
+}
 
 function usageSelect(key, label, choices) {
   return '<label class="usage-select"><span>' + label + '</span><span class="select-wrap">'
@@ -531,7 +637,8 @@ function field(label, name, value = '', config = {}) {
     + options(config.choices, value) + '</select>' + icon('chevron', 16) + '</span>'
     : config.area ? '<textarea name="' + name + '" rows="3" maxlength="' + (config.max || 600) + '"' + required + placeholder + '>' + esc(value) + '</textarea>'
     : '<input name="' + name + '" type="' + (config.type || 'text') + '" value="' + esc(value) + '"' + required + placeholder
-      + (config.type === 'number' ? ' min="1" max="200"' : ' maxlength="' + (config.max || 160) + '"')
+      + (config.type === 'number' ? ' min="' + (config.min ?? 1) + '" max="' + (config.max ?? 200) + '"'
+        : ' maxlength="' + (config.max || 160) + '"')
       + (config.autocomplete ? ' autocomplete="' + config.autocomplete + '"' : '')
       + (config.inputMode ? ' inputmode="' + config.inputMode + '"' : '') + (config.readonly ? ' readonly' : '') + '>';
   return '<label class="form-field ' + (config.wide ? 'wide' : '') + '"><span>' + label + (config.required === false ? ' <small>选填</small>' : '') + '</span>' + control + '</label>';
@@ -642,6 +749,97 @@ function photoDetails(id) {
   return '<figure class="equipment-photo"><figcaption>设备照片</figcaption>' + body + '</figure>';
 }
 
+function stockForm(action, item) {
+  dialogData = { item, action };
+  if (action === 'stock-item') {
+    const fields = field('耗材名称', 'title', item?.title, { wide: true, max: 100 })
+      + field('存放位置', 'location', item?.location, { wide: true, max: 100 })
+      + field('计量单位', 'unit', item?.unit || '件', { max: 20 })
+      + field('低库存提醒阈值', 'min', item?.min ?? 0, { type: 'number', min: 0, max: 1_000_000 });
+    return modal(item ? '编辑耗材' : '新增耗材', '', '<div class="form-grid">' + fields + '</div>',
+      cancelButton + confirmButton('保存'), 'stock');
+  }
+  if (!item) return;
+  const outgoing = action === 'stock-out';
+  const title = outgoing ? '登记领用' : '登记入库';
+  const fields = field('数量（' + esc(item.unit) + '）', 'amount', 1,
+    { type: 'number', max: outgoing ? item.quantity : Math.max(1, 1_000_000 - item.quantity) })
+    + field('用途或备注', 'note', '', { wide: true, area: true, required: false, max: 350 });
+  modal(title, item.title + ' · 当前 ' + item.quantity + ' ' + item.unit,
+    '<div class="form-grid">' + fields + '</div>', cancelButton + confirmButton(title), 'stock');
+}
+
+function maintenanceForm(d, u) {
+  dialogData = { d, u };
+  const details = definition([['异常情况', u.issue]]);
+  const fields = field('维修记录', 'note', '', { wide: true, area: true, max: 350 })
+    + field('处理结果', 'result', 'progress', { wide: true, choices: [['progress', '继续维修'], ['restored', '已修复，恢复空闲']] });
+  modal('登记维修', d.title + ' · ' + u.code, details + '<div class="form-grid review-field">' + fields + '</div>',
+    cancelButton + confirmButton('保存维修记录'), 'maintenance');
+}
+
+async function labelForm(d, u) {
+  const draft = { d, u };
+  dialogData = draft;
+  modal('单件二维码', d.title, '<p class="form-hint">正在生成标签…</p>', cancelButton);
+  try {
+    const { qrcode } = await import('./lab-qr.mjs');
+    if (!dialog.open || dialogData !== draft) return;
+    const link = new URL(location.href);
+    link.hash = 'unit=' + u.code;
+    const qr = qrcode(0, 'M');
+    qr.addData(link.href);
+    qr.make();
+    const image = qr.createDataURL(6, 24);
+    modal('单件二维码', '', '<div class="equipment-label"><img alt="单件详情二维码" src="' + image + '"><strong>'
+      + esc(d.title) + '</strong><span class="unit-code">' + esc(u.code) + '</span></div>',
+      '<a class="btn" download="' + esc(u.code) + '.gif" href="' + image + '">下载二维码</a>'
+      + button('打印标签', null, 'print-label', '', 'primary') + cancelButton);
+  } catch {
+    if (dialog.open && dialogData === draft) modal('单件二维码', d.title, '<p>二维码暂时无法生成，请重试。</p>', cancelButton);
+  }
+}
+
+function importForm(draft = {}) {
+  dialogData = draft;
+  const input = '<label class="form-field"><span>设备表格</span><input type="file" accept=".xlsx" data-import-file></label>';
+  const hint = '<p class="form-hint">读取首个可见工作表。表头需有设备名称、采购人、数量、存放位置、所属项目。每批最多 100 行。</p>';
+  const header = input + hint + '<p class="form-hint" role="status">' + esc(draft.error || '') + '</p>';
+  if (!draft.rows) return modal('批量导入设备', '', header, cancelButton);
+  const rows = draft.rows.filter(r => !draft.excluded.has(r.line));
+  const plan = rows.length ? planImport(data, rows) : null;
+  const valid = plan?.newUnits && !plan.errors.length && !plan.groups.some(e => e.status === 'conflict');
+  draft.preview = valid ? { rows, signature: plan.signature, source: draft.source } : null;
+  const repeats = draft.repeats.map(group => '<fieldset class="import-repeat"><legend>' + esc(group.row.title)
+    + ' · 核对重复行</legend>' + group.lines.map(line => '<label><input type="checkbox" data-import-line="' + line
+      + '"' + (draft.excluded.has(line) ? '' : ' checked') + '> 第 ' + line + ' 行</label>').join('') + '</fieldset>').join('');
+  const summary = plan ? '<p class="import-summary">将新增 ' + plan.groups.filter(row => row.status === 'new').length + ' 组、'
+    + plan.newUnits + ' 件设备</p>' : '<p class="import-summary">请选择要导入的行</p>';
+  const errors = (plan?.errors || []).map(e => '<li>' + esc((e.line ? '第 ' + e.line + ' 行 · ' : '') + e.message) + '</li>').join('');
+  const entries = (plan?.groups || []).map(({ row, lines, status, message }) =>
+    '<li><div><strong>' + esc(row.title) + '</strong><small>' + esc(row.buyer + ' · ' + row.location + ' · ' + row.project) + '</small>'
+    + '<small>第 ' + lines.join('、') + ' 行 · ' + row.count + ' 件</small></div>'
+    + badge(status === 'conflict' ? 'fault' : status === 'new' ? 'idle' : '', message) + '</li>').join('');
+  modal('批量导入设备', draft.source + ' · ' + draft.sheet, header + repeats + summary
+    + (errors ? '<ul class="import-errors">' + errors + '</ul>' : '') + '<ul class="import-preview">' + entries + '</ul>',
+    cancelButton + '<button type="submit" class="btn primary"' + (valid ? '' : ' disabled') + '>确认入账</button>', 'import');
+}
+
+async function selectImport(file) {
+  if (!file) return;
+  const draft = { error: '正在读取表格…' };
+  importForm(draft);
+  try {
+    const { readEquipmentSheet } = await import('./lab-xlsx.mjs');
+    const { sheet, rows } = await readEquipmentSheet(file);
+    const plan = planImport(data, rows);
+    if (dialogData === draft && dialog.open) importForm({ rows, sheet, source: file.name.slice(0, 160),
+      excluded: new Set(), repeats: plan.groups.filter(group => group.lines.length > 1) });
+  } catch (error) {
+    if (dialogData === draft && dialog.open) importForm({ error: error.message || '工作簿无法读取' });
+  }
+}
+
 function deviceForm(d) {
   dialogData = { d };
   const adding = !d;
@@ -659,6 +857,8 @@ function deviceForm(d) {
     + field('存放位置', 'location', d?.location, { max: 100, placeholder: '如 A区 · 试验台 01' })
     + field('所属项目', 'project', d?.project, { max: 100, placeholder: '填写所属项目' })
     + field('设备管理员', 'managerId', d?.managerId, { choices: managers, required: false })
+    + '<div class="wide" data-external-manager' + (d?.managerId ? ' hidden' : '') + '>'
+    + field('未注册的设备管理员', 'externalManager', d?.externalManager, { wide: true, required: false, max: 60 }) + '</div>'
     + field('备注', 'note', d?.note, { area: true, wide: true, required: false })
     + '<section class="wide record-fields"><h3>采购信息</h3><div class="form-grid">'
     + procurementFields({ ...d, buyer: d?.buyer || data.user.name }) + '</div></section>'
@@ -685,14 +885,18 @@ function deviceMenu(d) {
 }
 function unitMenu(d, u) {
   const attrs = keyed(d, u);
-  const items = button('采购详情', 'file', 'purchase', attrs) + (d.archived ? '' :
+  const entries = (u.maintenance || []).map(m => '<li><div><strong>' + esc(m.restored ? '维修完成' : '维修进展')
+    + '</strong><small>' + esc(m.actor + ' · ' + prettyTime(m.time, true)) + '</small><small>' + esc(m.note) + '</small></div></li>').join('');
+  const items = button('采购详情', 'file', 'purchase', attrs) + button('二维码', null, 'unit-label', attrs) + (d.archived ? '' :
     button(data.user.role === 'super' ? '编辑单件' : '申请修改单件', 'pencil', 'unit-edit', attrs)
     + button('申报异常', 'alert', 'fault', attrs)
+    + (u.state === 'fault' && canMaintain(data.user, d) ? button('登记维修', 'pencil', 'unit-maintenance', attrs, 'primary') : '')
     + (u.state === 'idle' ? button('申请', null, 'borrow', attrs, 'primary') : unitAction(d, u)));
   modal(u.code, d.title, definition([['状态', states[u.state]], ['存放位置', u.location || d.location],
     ...(u.state === 'use' ? [['使用人', u.userName], ['使用方式', loanLabel(u)], ['开始时间', prettyTime(u.since, true)],
       ...(u.dueOn ? [['预计归还日期', u.dueOn]] : [])] : []),
-    ...(u.state === 'fault' ? [['异常情况', u.issue]] : []), ['备注', u.note]]), items);
+    ...(u.state === 'fault' ? [['异常情况', u.issue]] : []), ['备注', u.note]])
+    + (entries ? '<section class="record-fields"><h3>维修记录</h3><ul class="stock-movements">' + entries + '</ul></section>' : ''), items);
 }
 function unitForm(kind, d, u) {
   const direct = kind === 'unit' && data.user.role === 'super';
@@ -753,11 +957,14 @@ function quickReturnForm(d, u) {
 }
 
 function requestDetail(r) {
+  if (!r) return toast('申请记录已更新', true);
   const d = findDevice(r.payload.deviceId);
   const isOwn = r.authorId === data.user.id;
-  const canAct = canReviewRequest(data.user, r);
+  const canAct = r.canReview;
   const pending = r.status === 'pending';
   let fields = [['申请人', r.author], ['提交时间', prettyTime(r.time, true)], ['审核状态', outcomes[r.status]]];
+  if (pending && r.assignedReviewer) fields.push(['按设备管理员分派', r.assignedReviewer]);
+  if (pending && r.managerIsAuthor) fields.push(['审批分派', '由其他管理员审批']);
   if (d?.managerName && r.kind !== 'edit') fields.push(['设备管理员', d.managerName]);
   if (r.kind === 'borrow' && r.payload.dueOn) fields.push(['预计归还日期', r.payload.dueOn]);
   if (r.reason) fields.push(['申请说明', r.reason]);
@@ -840,7 +1047,8 @@ function render() {
     root.innerHTML = signedOut();
     return;
   }
-  const pages = { devices: devicesPage, mine: () => requestsPage(false), approvals: () => requestsPage(true), usage: usagePage,
+  displayedDay = statDay(Date.now());
+  const pages = { devices: devicesPage, stock: stockPage, loans: loansPage, mine: () => requestsPage(false), approvals: () => requestsPage(true), usage: usagePage,
     history: historyPage, accounts: accountsPage, notices: noticesPage };
   root.innerHTML = shell(pages[page()]());
   if (search) {
@@ -848,9 +1056,17 @@ function render() {
     next?.focus({ preventScroll: true });
     if (next && caret) next.setSelectionRange(...caret);
   }
+  const code = location.hash.match(/^#unit=(EQ-\d+-\d+)$/)?.[1];
+  if (!code) openedUnitLink = '';
+  if (code && openedUnitLink !== code) {
+    openedUnitLink = code;
+    const d = data.devices.find(d => d.units.some(u => u.code === code));
+    if (d) unitMenu(d, d.units.find(u => u.code === code));
+    else toast('台账中找不到这个单件', true);
+  }
 }
 function exportCsv() {
-  const records = filteredDevices();
+  const records = filteredInventory();
   if (!records.length) return toast('当前筛选条件下没有可导出的设备', true);
   const cell = value => {
     const plain = String(value ?? '');
@@ -858,10 +1074,8 @@ function exportCsv() {
   };
   const rows = [['设备名称', '设备组编号', '组内数量', '单件编号', '购买人', '状态', '使用人', '异常情况', '存放位置', '所属项目',
     '设备备注', '单件备注', '购买日期', '购买审批人', '采购经费项目', '设备管理员', '使用方式', '预计归还日期', '单价（元）']];
-  for (const d of records) {
-    for (const u of d.units) {
-      if (filters.state && u.state !== filters.state) continue;
-      if (filters.location && (u.location || d.location) !== filters.location) continue;
+  for (const { d, found } of records) {
+    for (const u of found) {
       const p = u.purchase || d;
       rows.push([d.title, d.code, d.units.length, u.code, p.buyer, states[u.state], u.userName, u.issue, u.location || d.location,
         d.project, d.note, u.note, p.purchasedOn, p.purchaseApprover, p.fundingProject, d.managerName,
@@ -879,7 +1093,7 @@ function exportCsv() {
   toast('已导出 ' + (rows.length - 1) + ' 件设备');
 }
 
-const clear = () => { Object.assign(filters, { q: '', state: '', project: '', location: '' }); viewPage = 1; };
+const clear = () => { Object.assign(filters, { q: '', state: '', project: '', location: '', manager: '', sort: '' }); viewPage = 1; };
 document.addEventListener('click', event => {
   const anchor = event.target.closest('a[href^="#"]');
   if (anchor && root.contains(anchor)) {
@@ -895,6 +1109,11 @@ document.addEventListener('click', event => {
   const action = clicked.dataset.action;
   const key = clicked.dataset.id;
   if (action === 'close-modal') return dialog.close();
+  if (action === 'print-label') {
+    document.body.classList.add('print-equipment-label');
+    try { window.print(); } finally { document.body.classList.remove('print-equipment-label'); }
+    return;
+  }
   if (action === 'remove-photo') {
     const input = dialog.querySelector('[data-photo-input]');
     input.value = '';
@@ -932,9 +1151,12 @@ document.addEventListener('click', event => {
       break;
     }
     case 'new-device': deviceForm(); break;
+    case 'import-open': importForm(); break;
     case 'edit-device': deviceForm(d); break;
     case 'device-menu': deviceMenu(d); break;
     case 'unit-menu': unitMenu(d, u); break;
+    case 'unit-label': labelForm(d, u); break;
+    case 'unit-maintenance': maintenanceForm(d, u); break;
     case 'purchase': purchaseDetails(d, u); break;
     case 'quick-return': quickReturnForm(d, u); break;
     case 'borrow': case 'return': case 'fault': unitForm(action, d, u); break;
@@ -958,6 +1180,9 @@ document.addEventListener('click', event => {
     case 'device-page': viewPage = Number(key); render(); break;
     case 'list-page': secondaryPage = Number(key); render(); break;
     case 'list-tab': listFilter.status = key; secondaryPage = 1; render(); break;
+    case 'loan-tab': loanFilters.status = key; secondaryPage = 1; render(); break;
+    case 'stock-item': case 'stock-in': case 'stock-out':
+      stockForm(action, data.consumables.find(item => item.id === key)); break;
   }
 });
 
@@ -976,6 +1201,23 @@ document.addEventListener('compositionend', event => {
 document.addEventListener('change', event => {
   const element = event.target;
   if (element.hasAttribute('data-photo-input')) return selectPhoto(element);
+  if (element.hasAttribute('data-import-file')) return selectImport(element.files[0]);
+  if (element.hasAttribute('data-import-line')) {
+    const line = Number(element.dataset.importLine);
+    if (element.checked) dialogData.excluded.delete(line);
+    else dialogData.excluded.add(line);
+    importForm(dialogData);
+    dialog.querySelector('[data-import-line="' + line + '"]')?.focus({ preventScroll: true });
+    return;
+  }
+  if (element.hasAttribute('data-loan-scope')) {
+    loanFilters.scope = element.value;
+    secondaryPage = 1;
+    return render();
+  }
+  if (element.name === 'managerId' && element.closest('dialog')) {
+    dialog.querySelector('[data-external-manager]').hidden = Boolean(element.value);
+  }
   const usageKey = element.dataset.usageFilter;
   if (usageKey && Object.hasOwn(usageFilters, usageKey)) {
     usageFilters[usageKey] = element.value;
@@ -1002,7 +1244,14 @@ document.addEventListener('submit', event => {
     return write('password-change', { password: p.password }, '新密码已保存');
   }
   if (form.dataset.auth) return write(form.dataset.auth, p, form.dataset.auth === 'setup' ? '已创建超级管理员' : '');
-  const { d, u, r, kind, direct, action } = dialogData;
+  const { d, u, r, kind, direct, action, item, preview } = dialogData;
+  if (form.dataset.form === 'import') {
+    if (preview) return write('import-devices', preview, '设备已批量入账');
+    return;
+  }
+  if (form.dataset.form === 'stock') return write(action, { ...p, id: item?.id }, '耗材记录已保存');
+  if (form.dataset.form === 'maintenance') return write('maintenance', { deviceId: d.id, unitId: u.id,
+    version: u.version, note: p.note, restored: p.result === 'restored' }, '维修记录已保存');
   if (form.dataset.form === 'device') {
     const { photo, photoPending, photoError } = dialogData;
     if (photoPending || photoError) {
@@ -1019,7 +1268,7 @@ document.addEventListener('submit', event => {
       : write('request', { kind, payload: p }, '申请已提交，等待审核');
   }
   if (form.dataset.form === 'quick-return') {
-    return write('quick-return', { deviceId: d.id, unitId: u.id }, '已归还');
+    return write('quick-return', { deviceId: d.id, unitId: u.id, version: u.version }, '已归还');
   }
   if (form.dataset.form === 'delete-device') {
     return write('delete-device', { id: d.id, version: d.version, code: p.code.trim() }, '已删除归档设备');
@@ -1045,6 +1294,7 @@ dialog.addEventListener('close', () => {
 window.addEventListener('hashchange', () => {
   listFilter.q = '';
   listFilter.status = 'all';
+  loanFilters.status = 'all';
   secondaryPage = 1;
   mobileOpen = false;
   profileOpen = false;

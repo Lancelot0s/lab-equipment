@@ -70,6 +70,8 @@ ASSETS = {
     "/lab.mjs": ("docs/lab.mjs", "text/javascript"),
     "/lab-core.mjs": ("docs/lab-core.mjs", "text/javascript"),
     "/lab-demo.mjs": ("docs/lab-demo.mjs", "text/javascript"),
+    "/lab-xlsx.mjs": ("docs/lab-xlsx.mjs", "text/javascript"),
+    "/lab-qr.mjs": ("docs/lab-qr.mjs", "text/javascript"),
     "/lab-mark.svg": ("docs/lab-mark.svg", "image/svg+xml"),
 }
 
@@ -129,7 +131,14 @@ class JavaScriptCore:
 
 
 def run_core(state, user_id="", action="", fields=None, actor=None, photo_id=None):
-    pool = [str(uuid.uuid4()) for _ in range(max(256, len(state["users"]) + 8))] if action else []
+    budget = max(256, len(state["users"]) + 8)
+    if action == "import-devices":
+        budget = 704
+    elif action in ("account", "review", "edit"):
+        pending = sum(r["status"] == "pending" for r in state["requests"])
+        staff = sum(u["role"] in ("admin", "super") and not u.get("disabled") for u in state["users"])
+        budget = max(budget, pending * (staff + 1) + 8)
+    pool = [str(uuid.uuid4()) for _ in range(budget)] if action else []
     entry = {"state": state, "userId": user_id, "action": action, "fields": fields or {},
              "actor": actor, "uuids": pool, "photoId": photo_id}
     # Encode the payload twice so it is a JavaScript string argument to JSON.parse.
@@ -277,7 +286,7 @@ class LabHandler(BaseHTTPRequestHandler):
             return next((u for u in state["users"] if u["id"] == session[0] and not u.get("disabled")), None)
         return None
 
-    def read_request(self, with_photo):
+    def read_request(self, route):
         source = self.headers.get("Origin")
         if (source and source != ORIGIN) or self.headers.get("Sec-Fetch-Site") == "cross-site":
             raise LabError("请从系统页面发起操作", 403)
@@ -287,7 +296,8 @@ class LabHandler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             raise LabError("无效的请求长度")
-        if not 0 < size <= LIMIT + (BASE64_LIMIT if with_photo else 0):
+        limit = LIMIT + BASE64_LIMIT if route == "photo" else 256 * 1024 if route == "import" else LIMIT
+        if not 0 < size <= limit:
             raise LabError("提交内容为空或过长", 413)
         request = json.loads(self.rfile.read(size))
         if not isinstance(request, dict) or not isinstance(request.get("action"), str):
@@ -296,7 +306,7 @@ class LabHandler(BaseHTTPRequestHandler):
         if not isinstance(fields, dict):
             raise LabError("无效的操作参数")
         encoded = fields.get("photo")
-        if with_photo and size - (len(encoded) if isinstance(encoded, str) else 0) > LIMIT:
+        if route == "photo" and size - (len(encoded) if isinstance(encoded, str) else 0) > LIMIT:
             raise LabError("提交内容过长", 413)
         return request["action"], fields
 
@@ -340,18 +350,22 @@ class LabHandler(BaseHTTPRequestHandler):
         _, result = run_core(new_state, user_id=user["id"])
         return result, self.new_session(db, user)
 
-    def api(self, token, with_photo=False):
+    def api(self, token, route=""):
         with database() as db:
             if self.command == "GET":
                 return self.read_workspace(db, token)
-            if with_photo:
+            if route:
                 user = self.current_user(db, current_state(db), token)
                 if not user:
                     raise LabError("请重新登录", 401)
                 if user.get("mustChangePassword"):
                     raise LabError("请先修改初始密码", 403)
-            action, p = self.read_request(with_photo)
-            photo = decode_photo(action, p) if with_photo else None
+                if route == "import" and user["role"] != "super":
+                    raise LabError("需要超级管理员权限", 403)
+            action, p = self.read_request(route)
+            if route == "import" and action != "import-devices":
+                raise LabError("不是导入操作")
+            photo = decode_photo(action, p) if route == "photo" else None
             if action == "logout":
                 if token:
                     db.execute("DELETE FROM sessions WHERE token = ?", (token_digest(token),))
@@ -415,7 +429,9 @@ class LabHandler(BaseHTTPRequestHandler):
             if path == "/api/workspace" and self.command in ("GET", "POST"):
                 return self.api(self.token())
             if path == "/api/workspace/add-with-photo" and self.command == "POST":
-                return self.api(self.token(), with_photo=True)
+                return self.api(self.token(), route="photo")
+            if path == "/api/workspace/import" and self.command == "POST":
+                return self.api(self.token(), route="import")
             match = PHOTO_PATH.fullmatch(path)
             if match and self.command in ("GET", "HEAD"):
                 return self.read_photo(self.token(), match.group(1))

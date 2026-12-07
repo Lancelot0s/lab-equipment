@@ -5,7 +5,7 @@ export const outcomes = { pending: '待审核', approved: '已通过', rejected:
 export const purchaseLabels = { buyer: '购买人', purchasedOn: '购买日期', purchaseApprover: '购买审批人',
   fundingProject: '采购经费项目', unitPriceCents: '单价（元）' };
 export const deviceLabels = { title: '设备名称', count: '数量', location: '存放位置', project: '所属项目',
-  managerId: '设备管理员', note: '备注', ...purchaseLabels };
+  managerId: '设备管理员', externalManager: '未注册的设备管理员', note: '备注', ...purchaseLabels };
 export const loanKinds = { quick: '临时取用', long: '长期使用', manual: '管理员登记' };
 export const priceText = cents => Number.isSafeInteger(cents) && cents >= 0
   ? Math.floor(cents / 100) + '.' + String(cents % 100).padStart(2, '0') : '';
@@ -66,6 +66,7 @@ function procurement(p, defaults = {}) {
 }
 
 const canAssignDevice = user => Boolean(user && !user.disabled && !user.hideFromDeviceManagers);
+export const canMaintain = (user, device) => canReview(user) || device.managerId === user.id;
 
 function checkManager(s, managerId, previous) {
   if (!managerId || managerId === previous) return;
@@ -81,6 +82,7 @@ function details(s, p, d = {}) {
     title: field(p.title, '设备名称', 100), ...procurement(p, d),
     count, location: field(p.location, '存放位置', 100), project: field(p.project, '所属项目', 100),
     note: field(p.note, '备注', 600, false), managerId,
+    externalManager: managerId ? '' : field(p.externalManager ?? d.externalManager, '未注册的设备管理员', 60, false),
   };
 }
 
@@ -140,8 +142,38 @@ function targetOf(d, u) {
   return d ? d.title + (u ? ' / ' + u.code : '') : '';
 }
 
-export function canReviewRequest(user, request) {
-  return canReview(user) && (request.authorId !== user.id || (user.role === 'super' && request.kind !== 'add'));
+function requestManager(s, request) {
+  const d = request.kind === 'add' ? request.payload : s.devices.find(d => d.id === request.payload.deviceId && !d.archived);
+  const assigned = d?.managerId && person(s, d.managerId);
+  return assigned && !assigned.disabled ? assigned : null;
+}
+
+export function canReviewRequest(s, user, request) {
+  if (user.disabled || request.status !== 'pending') return false;
+  const manager = requestManager(s, request);
+  if (!manager) return canReview(user);
+  if (manager.id !== request.authorId) return manager.id === user.id;
+  return canReview(user) && request.authorId !== user.id;
+}
+
+function notifyReviewers(s, request) {
+  for (const reviewer of s.users.filter(u => canReviewRequest(s, u, request))) {
+    if (s.notices.some(n => n.requestId === request.id && n.recipient === reviewer.id && n.reviewNotice)) continue;
+    notice(s, reviewer.id, '待审核 · ' + kinds[request.kind], request.author + ' · ' + request.target, request.id);
+    s.notices[0].reviewNotice = true;
+  }
+}
+
+function availableDeviceManager(s, p, previousId) {
+  const candidate = p.managerId && person(s, p.managerId);
+  if (!p.managerId || p.managerId === previousId || (candidate && !candidate.disabled)) return p;
+  return { ...p, managerId: '', externalManager: candidate?.name || p.externalManager || '' };
+}
+
+function refreshReviewers(s, deviceId) {
+  for (const request of s.requests) {
+    if (request.status === 'pending' && (!deviceId || request.payload.deviceId === deviceId)) notifyReviewers(s, request);
+  }
 }
 
 function unitDetailChanges(d, unit, changes) {
@@ -166,13 +198,15 @@ function unitDetailChanges(d, unit, changes) {
 }
 
 function apply(s, user, kind, payload) {
-  const p = payload;
+  let p = payload;
   if (kind === 'add') {
+    p = availableDeviceManager(s, p);
     checkManager(s, p.managerId);
     return { target: targetOf(writeDevice(s, p)), detail: '登记 ' + p.count + ' 件 · ' + p.location };
   }
   const d = getDevice(s, p.deviceId);
   if (kind === 'edit') {
+    p = availableDeviceManager(s, p, d.managerId);
     checkManager(s, p.managerId, d.managerId);
     const before = { ...d, count: units(d).length };
     changeDevice(d, p);
@@ -187,10 +221,12 @@ function apply(s, user, kind, payload) {
   const unit = getUnit(d, p.unitId);
   const prior = states[unit.state] + (unit.userId ? ' · ' + name(s, unit.userId) : '') + (unit.issue ? ' · ' + unit.issue : '');
   if (kind === 'borrow') {
+    if (p.version !== undefined && p.version !== unit.version) fail('单件已变更，请驳回并重新申请领用', 409);
     if (unit.state !== 'idle') fail('这件设备已不可领用，请选择其他空闲单件', 409);
     Object.assign(unit, { state: 'use', userId: user.id, issue: '', since: now(),
       loanMode: 'long', dueOn: p.dueOn || '' });
   } else if (kind === 'return' || kind === 'quick-return') {
+    if (p.version !== undefined && p.version !== unit.version) fail('单件已变更，请重新提交归还', 409);
     if (unit.state !== 'use' || unit.userId !== user.id) fail('该设备已不在你的领用名下', 409);
     if (kind === 'quick-return' && unit.loanMode !== 'quick') fail('长期领用请提交归还申请', 403);
     Object.assign(unit, { state: 'idle', userId: '', issue: '', since: '', loanMode: '', dueOn: '' });
@@ -243,21 +279,111 @@ function submit(s, user, kind, input, photoId) {
   const req = { ...stamp(), kind, payload, reason, target, authorId: user.id, author: user.name, status: 'pending' };
   s.requests.unshift(req);
   audit(s, user, '提交' + kinds[kind], target, payload.issue || reason);
-  const reviewers = s.users.filter(u => !u.disabled && canReviewRequest(u, req));
-  const assigned = d ? d.managerId : payload.managerId;
-  const manager = assigned && person(s, assigned);
-  const recipients = reviewers.some(u => u.id === assigned)
-    ? reviewers.filter(u => u.id === assigned || u.role === 'super') : reviewers;
-  for (const reviewer of recipients) {
-    notice(s, reviewer.id, '待审核 · ' + kinds[kind], user.name + ' · ' + target, req.id);
+  notifyReviewers(s, req);
+}
+
+const importKey = d => JSON.stringify([d.title, d.buyer, d.location, d.project].map(value =>
+  String(value ?? '').normalize('NFKC').trim().toLowerCase()));
+
+export function planImport(s, rows) {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 100) fail('每批须包含 1 至 100 行设备');
+  const entries = new Map();
+  const errors = [];
+  for (const [index, raw] of rows.entries()) {
+    const line = Number.isInteger(raw?.line) && raw.line >= 2 && raw.line <= 1_048_576 ? raw.line : index + 2;
+    try {
+      const row = details(s, raw, {});
+      const key = importKey(row);
+      const previous = entries.get(key);
+      if (previous) {
+        const { count: _, ...original } = previous.row;
+        const { count, ...current } = row;
+        if (JSON.stringify(current) !== JSON.stringify(original)) fail('同组行的采购详情或备注不一致，请核对后拆分');
+        if (previous.row.count + count > 200) fail('同组设备合计不得超过 200 件');
+        previous.row.count += count;
+        previous.lines.push(line);
+      } else {
+        entries.set(key, { row, lines: [line] });
+      }
+    } catch (error) {
+      errors.push({ line, message: error.status ? error.message : '设备字段格式不正确' });
+    }
   }
-  if (manager && !manager.disabled && manager.id !== user.id && !recipients.some(u => u.id === manager.id)) {
-    notice(s, manager.id, '设备申请 · ' + kinds[kind], user.name + ' · ' + target, req.id);
+  const pending = new Set(s.requests.filter(r => r.kind === 'add' && r.status === 'pending').map(r => importKey(r.payload)));
+  for (const [key, entry] of entries) {
+    const existing = s.devices.filter(d => importKey(d) === key);
+    const codes = existing.map(d => d.code).join('、');
+    const device = existing[0];
+    if (pending.has(key)) Object.assign(entry, { status: 'conflict', message: '有相同的新增设备申请待审批' });
+    else if (!device) Object.assign(entry, { status: 'new', message: '可新增' });
+    else if (existing.length === 1 && !device.archived && units(device).length === entry.row.count) {
+      Object.assign(entry, { status: 'existing', message: '台账已有同组同数量记录 · ' + codes });
+    } else Object.assign(entry, { status: 'conflict', message: '同组台账记录需要确认 · ' + codes });
   }
+  const groups = [...entries.values()];
+  const newUnits = groups.filter(e => e.status === 'new').reduce((sum, e) => sum + e.row.count, 0);
+  if (newUnits > 500) errors.push({ line: 0, message: '每批最多新增 500 件设备' });
+  return { groups, errors, newUnits, signature: JSON.stringify(groups.map(e => [e.status, e.message])) };
+}
+
+function stockInteger(value, label, min = 0) {
+  const amount = Number(value);
+  const numeric = typeof value === 'number' || (typeof value === 'string' && /^\d+$/.test(value.trim()));
+  if (!numeric || !Number.isSafeInteger(amount) || amount < min || amount > 1_000_000) {
+    fail(label + '须为 ' + min + ' 至 1000000 的整数');
+  }
+  return amount;
+}
+
+function changeStock(s, user, action, p) {
+  if (action !== 'stock-out' && !canReview(user)) fail('需要管理员权限', 403);
+  const catalog = s.consumables ||= [];
+  const item = p.id ? catalog.find(c => c.id === p.id) : null;
+  if (p.id && !item) fail('耗材记录不存在', 404);
+  if (action === 'stock-item') {
+    const title = field(p.title, '耗材名称', 100);
+    const location = field(p.location, '存放位置', 100);
+    const unit = field(p.unit, '计量单位', 20);
+    const min = stockInteger(p.min, '提醒阈值');
+    if (catalog.some(c => c !== item && c.title === title && c.location === location && c.unit === unit)) {
+      fail('相同名称、位置和计量单位的耗材已经存在', 409);
+    }
+    if (item) {
+      Object.assign(item, { title, location, unit, min });
+    } else {
+      catalog.unshift({ id: id(), title, location, unit, min, quantity: 0 });
+    }
+    audit(s, user, item ? '修改耗材' : '新增耗材', title, location + ' · 库存提醒阈值 ' + min + unit);
+    return;
+  }
+  if (!item) fail('请选择耗材');
+  const amount = stockInteger(p.amount, '登记数量', 1);
+  const note = field(p.note, '用途或备注', 350, false);
+  const next = item.quantity + (action === 'stock-out' ? -amount : amount);
+  if (next < 0 || next > 1_000_000) fail(next < 0 ? '库存不足，请刷新后核对数量' : '库存超过可登记上限', 409);
+  item.quantity = next;
+  (s.stockMovements ||= []).unshift({ ...stamp(), stockId: item.id, title: item.title, unit: item.unit,
+    actor: user.name, actorId: user.id, amount, next, action, note });
+  audit(s, user, action === 'stock-out' ? '领取耗材' : '耗材入库', item.title,
+    amount + item.unit + ' · 结余 ' + next + item.unit + (note ? ' · ' + note : ''));
 }
 
 export function mutate(s, user, action, body = {}, photoId) {
   const p = body || {};
+  if (['stock-item', 'stock-in', 'stock-out'].includes(action)) return changeStock(s, user, action, p);
+  if (action === 'maintenance') {
+    const d = getDevice(s, p.deviceId);
+    const u = getUnit(d, p.unitId);
+    if (!canMaintain(user, d)) fail('需要设备管理员或管理员权限', 403);
+    if (p.version !== u.version || u.state !== 'fault') fail('单件状态已更新，请重新打开详情', 409);
+    const note = field(p.note, '维修记录', 350);
+    const restored = p.restored === true;
+    (u.maintenance ||= []).unshift({ ...stamp(), actor: user.name, issue: u.issue, note, restored });
+    if (restored) Object.assign(u, { state: 'idle', issue: '' });
+    u.version++;
+    audit(s, user, restored ? '维修完成 · 恢复使用' : '登记维修', targetOf(d, u), note);
+    return;
+  }
   if (action === 'quick-return') {
     const result = apply(s, user, action, p);
     audit(s, user, '登记临时归还', result.target, result.detail);
@@ -277,7 +403,7 @@ export function mutate(s, user, action, body = {}, photoId) {
       audit(s, user, '撤回' + kinds[r.kind], r.target);
       return;
     }
-    if (!canReviewRequest(user, r)) fail('没有审核这条申请的权限', 403);
+    if (!canReviewRequest(s, user, r)) fail('没有审核这条申请的权限', 403);
     if (!['approved', 'rejected'].includes(p.result)) fail('请选择审核结果');
     const comment = field(p.comment, '审核意见', 350, p.result === 'rejected');
     let applied;
@@ -286,9 +412,10 @@ export function mutate(s, user, action, body = {}, photoId) {
       if (!author || (r.kind === 'borrow' && author.disabled)) fail('申请人的账户已停用，请驳回申请', 409);
       applied = apply(s, author, r.kind, r.payload);
     }
-    Object.assign(r, { status: p.result, comment, reviewer: user.name, closed: now() });
+    Object.assign(r, { status: p.result, comment, reviewer: user.name, reviewerId: user.id, closed: now() });
     audit(s, user, outcomes[p.result] + ' · ' + kinds[r.kind], applied?.target || r.target, [applied?.detail, comment].filter(Boolean).join('；'));
     notice(s, r.authorId, outcomes[p.result] + ' · ' + kinds[r.kind], [r.target, comment].filter(Boolean).join(' · '), r.id);
+    if (p.result === 'approved' && r.kind === 'edit') refreshReviewers(s, r.payload.deviceId);
     return;
   }
   if (action === 'notice') {
@@ -296,9 +423,22 @@ export function mutate(s, user, action, body = {}, photoId) {
     return;
   }
   if (user.role !== 'super') fail('没有执行此操作的权限', 403);
+  if (action === 'import-devices') {
+    const plan = planImport(s, p.rows);
+    if (plan.errors.length || plan.groups.some(e => e.status === 'conflict') || !plan.newUnits) fail('请先核对导入预览', 409);
+    if (p.signature !== plan.signature) fail('台账或待审申请已有更新，请重新预览后导入', 409);
+    const source = field(p.source, '来源文件', 160);
+    for (const { row, status, lines } of plan.groups) {
+      if (status !== 'new') continue;
+      const d = writeDevice(s, row);
+      audit(s, user, '批量录入设备', targetOf(d), source + ' · 第 ' + lines.join('、') + ' 行 · ' + row.count + ' 件');
+    }
+    return;
+  }
   if (action === 'edit') {
     const result = apply(s, user, 'edit', requestPayload(s, user, 'edit', p));
     audit(s, user, '修改设备', result.target, result.detail);
+    refreshReviewers(s, p.deviceId);
     return;
   }
   if (action === 'unit') {
@@ -383,6 +523,7 @@ export function mutate(s, user, action, body = {}, photoId) {
       s.users.push({ ...values, id: id(), [loginField]: login });
     }
     audit(s, user, account ? '更新账号' : '添加账号', displayName, roles[p.role] + (disabled ? ' · 停用' : ' · 启用') + (account && p.credential ? ' · 重置密码' : ''));
+    refreshReviewers(s);
     return;
   }
   fail('不支持的操作');
@@ -426,16 +567,27 @@ export function view(s, user) {
   const assignedNotices = new Set(s.notices.filter(n => n.recipient === user.id).map(n => n.requestId));
   return {
     user: identity,
+    approvalCenter: staff || managed.size > 0 || s.requests.some(r => r.reviewerId === user.id || canReviewRequest(s, user, r)),
     managers: s.users.filter(canAssignDevice).map(({ id, name, role }) => ({ id, name, role })),
     devices: s.devices.filter(d => !d.archived || user.role === 'super')
-      .map(d => ({ ...d, managerName: d.managerId ? name(s, d.managerId) : '', units: units(d).map(u => ({ ...u, userName: name(s, u.userId) })) })),
+      .map(d => ({ ...d, managerName: name(s, d.managerId) || d.externalManager || '', units: units(d).map(u => ({ ...u, userName: name(s, u.userId) })) })),
+    consumables: s.consumables || [],
+    stockMovements: (s.stockMovements || []).filter(m => staff || m.actorId === user.id),
     usage: usageByDay(s, user),
-    requests: s.requests.filter(r => staff || r.authorId === user.id
-      || (assignedNotices.has(r.id) && (managed.has(r.payload.deviceId) || (r.kind === 'add' && r.payload.managerId === user.id)))),
+    requests: s.requests.filter(r => staff || r.authorId === user.id || r.reviewerId === user.id || canReviewRequest(s, user, r)
+      || (assignedNotices.has(r.id) && (managed.has(r.payload.deviceId) || (r.kind === 'add' && r.payload.managerId === user.id))))
+      .map(r => {
+        const manager = requestManager(s, r);
+        return { ...r, canReview: canReviewRequest(s, user, r),
+          assignedReviewer: manager && manager.id !== r.authorId ? manager.name : '',
+          managerIsAuthor: Boolean(manager && manager.id === r.authorId) };
+      }),
     history: s.history.filter(h => staff || h.actorId === user.id).map(({ usage, ...entry }) => entry),
-    notices: s.notices.filter(n => n.recipient === user.id).map(n => ({
-      ...n, pending: s.requests.some(r => r.id === n.requestId && r.status === 'pending'),
-    })),
+    notices: s.notices.filter(n => n.recipient === user.id).flatMap(n => {
+      const request = s.requests.find(r => r.id === n.requestId && r.status === 'pending');
+      if (request && n.reviewNotice && !canReviewRequest(s, user, request)) return [];
+      return [{ ...n, pending: Boolean(request) }];
+    }),
     accounts: user.role === 'super' ? s.users.map(({ id, username, email, name, role, disabled, owner }) => (
       { id, username: username || email, name, role, disabled: Boolean(disabled), owner: Boolean(owner) }
     )) : [],

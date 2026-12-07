@@ -1,4 +1,4 @@
-import { empty, mutate, kinds } from './lab-core.mjs';
+import { empty, mutate, kinds, statDay } from './lab-core.mjs';
 
 export function sample() {
   const s = empty();
@@ -49,7 +49,7 @@ export function sample() {
     const d = s.devices[index];
     const unit = d.units[0];
     Object.assign(unit, { state: 'use', userId: holder.id, since: offset(days, 2),
-      loanMode: index === 5 ? 'quick' : 'long', dueOn: index === 5 ? '' : offset(-7).slice(0, 10) });
+      loanMode: index === 5 ? 'quick' : 'long', dueOn: index === 5 ? '' : statDay(offset(index === 0 ? 2 : index === 2 ? -2 : -7)) });
     historicalUse(d, unit, holder, unit.since);
   }
   s.devices[0].units[1].location = 'A区 · 试验台 02';
@@ -69,5 +69,11 @@ export function sample() {
   const balance = s.devices[0];
   mutate(s, member, 'request', { kind: 'borrow', payload: { deviceId: balance.id, unitId: balance.units[1].id,
     reason: '称量材料表征实验样品', dueOn: offset(-4).slice(0, 10) } });
+  mutate(s, zhou, 'request', { kind: 'return', payload: { deviceId: s.devices[2].id, unitId: s.devices[2].units[0].id, reason: '设备已清洁归位' } });
+  for (const [title, unit, min, amount] of [['一次性移液枪头', '盒', 4, 3], ['滤膜', '包', 2, 8]]) {
+    mutate(s, admin, 'stock-item', { title, unit, min, location: 'B区 · 耗材柜' });
+    mutate(s, admin, 'stock-in', { id: s.consumables[0].id, amount });
+  }
+  mutate(s, member, 'stock-out', { id: s.consumables[0].id, amount: 1, note: '样品前处理' });
   return s;
 }

@@ -86,12 +86,12 @@ function current(req, state) {
   return session && state.users.find(user => !user.disabled && user.id === session.user_id);
 }
 
-async function body(req, withPhoto) {
+async function body(req, route) {
   if (req.headers.origin && req.headers.origin !== origin) fail('请从系统页面发起操作', 403);
   if (req.headers['sec-fetch-site'] === 'cross-site') fail('请从系统页面发起操作', 403);
   if (!req.headers['content-type']?.startsWith('application/json')) fail('无效的请求格式', 415);
   const buffers = [];
-  const limit = bodyLimit + (withPhoto ? base64Limit : 0);
+  const limit = route === 'photo' ? bodyLimit + base64Limit : route === 'import' ? 256 * 1024 : bodyLimit;
   if (Number(req.headers['content-length']) > limit) fail('提交内容过长', 413);
   let size = 0;
   for await (const chunk of req) {
@@ -101,7 +101,7 @@ async function body(req, withPhoto) {
   }
   const parsed = JSON.parse(Buffer.concat(buffers).toString('utf8'));
   if (!parsed || typeof parsed.action !== 'string') fail('无效的操作');
-  if (withPhoto && size - (typeof parsed.body?.photo === 'string' ? parsed.body.photo.length : 0) > bodyLimit) {
+  if (route === 'photo' && size - (typeof parsed.body?.photo === 'string' ? parsed.body.photo.length : 0) > bodyLimit) {
     fail('提交内容过长', 413);
   }
   return parsed;
@@ -140,22 +140,24 @@ function decodePhoto(action, p) {
   return bytes;
 }
 
-async function api(req, res, withPhoto = false) {
+async function api(req, res, route = '') {
   const mode = 'local';
-  if (!withPhoto && req.method === 'GET') {
+  if (!route && req.method === 'GET') {
     const state = before();
     const user = current(req, state);
     if (!user) return response(res, { mode, setup: !state.users.length }, 401);
     return response(res, { mode, ...view(state, user) });
   }
   if (req.method !== 'POST') return response(res, { error: '不支持的请求方式' }, 405);
-  if (withPhoto) {
+  if (route) {
     const user = current(req, before());
     if (!user) fail('请重新登录', 401);
     if (user.mustChangePassword) fail('请先修改初始密码', 403);
+    if (route === 'import' && user.role !== 'super') fail('需要超级管理员权限', 403);
   }
-  const { action, body: p = {} } = await body(req, withPhoto);
-  const photo = withPhoto ? decodePhoto(action, p) : null;
+  const { action, body: p = {} } = await body(req, route);
+  if (route === 'import' && action !== 'import-devices') fail('不是导入操作');
+  const photo = route === 'photo' ? decodePhoto(action, p) : null;
   if (action === 'setup') {
     throttle(req);
     if (p.code !== setupCode) fail('初始化代码不正确', 403);
@@ -220,6 +222,8 @@ const paths = {
   '/lab.mjs': ['lab.mjs', 'text/javascript'],
   '/lab-core.mjs': ['lab-core.mjs', 'text/javascript'],
   '/lab-demo.mjs': ['lab-demo.mjs', 'text/javascript'],
+  '/lab-xlsx.mjs': ['lab-xlsx.mjs', 'text/javascript'],
+  '/lab-qr.mjs': ['lab-qr.mjs', 'text/javascript'],
   '/lab-mark.svg': ['lab-mark.svg', 'image/svg+xml'],
 };
 
@@ -231,7 +235,8 @@ const server = createServer(async (req, res) => {
   try {
     const pathname = new URL(req.url, origin).pathname;
     if (pathname === '/api/workspace') return await api(req, res);
-    if (pathname === '/api/workspace/add-with-photo') return await api(req, res, true);
+    if (pathname === '/api/workspace/add-with-photo') return await api(req, res, 'photo');
+    if (pathname === '/api/workspace/import') return await api(req, res, 'import');
     const id = pathname.match(photoPath)?.[1];
     if (id && ['GET', 'HEAD'].includes(req.method)) return readPhoto(req, res, id);
     const file = paths[pathname];
